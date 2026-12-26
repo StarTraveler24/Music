@@ -1,4 +1,4 @@
--- MUSIC PLAYER v3 | CC:Tweaked
+-- MUSIC PLAYER v4 | Advanced Noisy Pocket Computer + desktop support
 -- Streams user-managed DFPWM files; playlists are saved on this computer.
 local dfpwm = require("cc.audio.dfpwm")
 local speaker = peripheral.find("speaker")
@@ -238,6 +238,8 @@ local P={
 }
 local W,H=term.getSize()
 local buttons={}
+local pocketLists=false
+local listCursor=1
 local function cut(s,w)
     s=tostring(s or "")
     if w<=0 then return "" end
@@ -264,7 +266,7 @@ local function button(x,y,label,action,active)
     return x+#text+1
 end
 local function chooseView(name)
-    view=name; selected=1; songScroll=0; message=""
+    view=name; selected=1; songScroll=0; message=""; pocketLists=false
 end
 local function prompt(label, options)
     term.setBackgroundColor(P.bg); term.setTextColor(P.text); term.clear()
@@ -333,12 +335,130 @@ local function toggleLoop()
     config.loop=({off="all",all="one",one="off"})[config.loop]; save()
 end
 local side, top, rows, listRows=0,0,0,0
+local function splitTrack(song)
+    if not song then return "", "" end
+    local artist, name=song.name:match("^(.-) %- (.+)$")
+    if artist then return artist,name end
+    return "",song.name
+end
+local function showLists()
+    pocketLists=not pocketLists
+    if pocketLists then
+        for i,n in ipairs(names()) do
+            if n==view then listCursor=i; break end
+        end
+    end
+    message=""
+end
+local function renderPocket()
+    side=0
+    top=5
+    rows=math.max(1,math.floor((H-12)/2))
+    listRows=math.max(1,H-12)
+    local t=tracks(view)
+    local list=names()
+    selected=clamp(selected,1,math.max(1,#t))
+    songScroll=clamp(songScroll,0,math.max(0,#t-rows))
+    listCursor=clamp(listCursor,1,#list)
+    listScroll=clamp(listScroll,0,math.max(0,#list-listRows))
+
+    draw(1,1," MUSIC",P.accent,P.panel,W)
+    local live=libraryState.." "..#songs
+    draw(math.max(8,W-#live),1,live,P.positive,P.panel)
+    local x=1
+    x=button(x,2,pocketLists and "Songs" or "Lists",showLists,pocketLists)
+    x=button(x,2,"Refresh",refresh)
+    x=button(x,2,"Quit",function() running=false; stop() end)
+
+    draw(1,3,pocketLists and " YOUR PLAYLISTS" or (" "..view.." ("..#t..")"),
+        P.accent,P.bg,W)
+    draw(1,4,string.rep("-",W),P.line)
+
+    if pocketLists then
+        for i=1,listRows do
+            local idx=listScroll+i
+            local name=list[idx]
+            if name then
+                local y=top+i-1
+                local count=tostring(#tracks(name))
+                local active=idx==listCursor
+                local fg=active and P.selectedText or P.text
+                local bg=active and P.selected or P.panel
+                draw(1,y,(name==view and "* " or "  ")..cut(name,W-#count-4),fg,bg,W)
+                draw(W-#count,y,count,fg,bg)
+                buttons[#buttons+1]={x=1,y=y,w=W,act=function()
+                    listCursor=idx; chooseView(name)
+                end}
+            end
+        end
+    else
+        if #t==0 then draw(2,top,"No songs in playlist",P.muted,P.bg,W-2) end
+        for i=1,rows do
+            local idx=songScroll+i
+            local song=t[idx]
+            if song then
+                local y=top+(i-1)*2
+                local active=idx==selected
+                local playing=current and current.id==song.id
+                local artist,name=splitTrack(song)
+                local bg=active and P.selected or (i%2==0 and P.panel or P.bg)
+                local fg=active and P.selectedText or P.text
+                draw(1,y,(playing and ">" or " ").." "..name,fg,bg,W)
+                draw(1,y+1,"  "..(artist~="" and artist or "Instrumental / Other"),
+                    active and P.selectedText or P.muted,bg,W)
+                for yy=y,y+1 do
+                    buttons[#buttons+1]={x=1,y=yy,w=W,act=function()
+                        if selected==idx then playSelected() else selected=idx end
+                    end}
+                end
+            end
+        end
+    end
+    local count=pocketLists and #list or #t
+    local offset=pocketLists and listScroll or songScroll
+    local visible=pocketLists and listRows or rows
+    local function scroll(n)
+        if pocketLists then listScroll=listScroll+n else songScroll=songScroll+n end
+    end
+    x=1
+    x=button(x,H-7,"Up",function() scroll(-visible) end)
+    x=button(x,H-7,"Down",function() scroll(visible) end)
+    local range=count==0 and "0/0" or ((offset+1).."-"..math.min(offset+visible,count).."/"..count)
+    draw(W-#range,H-7,range,P.muted)
+    x=1
+    if pocketLists then
+        x=button(x,H-6,"+ New",createList)
+        x=button(x,H-6,"Back",showLists)
+    else
+        x=button(x,H-6,"+ Add",addSelected)
+        x=button(x,H-6,"Remove",removeSelected)
+    end
+    local artist,name=splitTrack(current or previous)
+    local status=current and state or "STOPPED"
+    draw(1,H-5," "..status..(artist~="" and " | "..artist or ""),
+        current and P.positive or P.muted,P.panel,W)
+    draw(1,H-4," "..(name~="" and name or "Choose a song"),P.text,P.panel,W)
+    x=1
+    x=button(x,H-3,"|<",function() skip(-1,false) end)
+    x=button(x,H-3,current and "STOP" or "PLAY",toggle,current~=nil)
+    x=button(x,H-3,">|",function() skip(1,false) end)
+    x=1
+    x=button(x,H-2,"-",function() changeVolume(-0.1) end)
+    local vol=math.floor(config.volume*100+0.5).."%"
+    draw(x,H-2,"Vol "..vol,P.text,P.bg,12)
+    x=button(x+12,H-2,"+",function() changeVolume(0.1) end)
+    x=1
+    x=button(x,H-1,config.shuffle and "Shuffle ON" or "Shuffle OFF",toggleShuffle,config.shuffle)
+    x=button(x,H-1,"Loop:"..config.loop:upper(),toggleLoop,config.loop~="off")
+    draw(1,H,message~="" and message or (pocketLists and "Tap a playlist" or "Tap song, then PLAY"),P.muted,P.bg,W)
+end
 local function render()
     W,H=term.getSize(); buttons={}
     term.setBackgroundColor(P.bg); term.clear(); term.setCursorBlink(false)
+    if W>=24 and H>=18 and W<38 then renderPocket(); return end
     if W<38 or H<14 then
-        draw(1,1,"Music v3",P.accent)
-        draw(1,3,"Screen too small. Resize to 38x14.")
+        draw(1,1,"Music v4",P.accent)
+        draw(1,3,"Screen too small. Need 24x18.")
         draw(1,4,"Press Q to quit.")
         return
     end
@@ -427,9 +547,16 @@ local function gui()
                 if c==hit.y and b>=hit.x and b<hit.x+hit.w then hit.act(); break end
             end
         elseif e=="mouse_scroll" then
-            if b<=side then listScroll=listScroll+a else songScroll=songScroll+a end
+            if (W<38 and pocketLists) or (W>=38 and b<=side) then listScroll=listScroll+a else songScroll=songScroll+a end
         elseif e=="key" then
-            if a==keys.up then moveSong(-1)
+            if W<38 and pocketLists and (a==keys.up or a==keys.down or a==keys.pageUp or a==keys.pageDown) then
+                local delta=(a==keys.up and -1) or (a==keys.down and 1)
+                    or (a==keys.pageUp and -listRows) or listRows
+                listCursor=clamp(listCursor+delta,1,#names())
+                if listCursor<=listScroll then listScroll=listCursor-1 end
+                if listCursor>listScroll+listRows then listScroll=listCursor-listRows end
+            elseif W<38 and pocketLists and a==keys.enter then chooseView(names()[listCursor])
+            elseif a==keys.up then moveSong(-1)
             elseif a==keys.down then moveSong(1)
             elseif a==keys.pageUp then moveSong(-rows)
             elseif a==keys.pageDown then moveSong(rows)
@@ -441,6 +568,7 @@ local function gui()
             local ch=a:lower()
             if ch=="q" then running=false; stop()
             elseif ch=="s" then stop()
+            elseif ch=="l" and W<38 then showLists()
             elseif ch=="r" then refresh()
             elseif ch=="n" then createList()
             elseif ch=="a" then addSelected()
