@@ -1,4 +1,4 @@
--- MUSIC PLAYER v5 | Pocket-first, minimal handheld interface
+-- MUSIC PLAYER v6 | Pocket-first, individual record colors
 -- Streams user-managed DFPWM files; playlists are saved on this computer.
 local dfpwm = require("cc.audio.dfpwm")
 local speaker = peripheral.find("speaker")
@@ -246,7 +246,8 @@ local oldPalette={}
 if colored and W<38 and term.getPaletteColor and term.setPaletteColor then
     local elegant={
         [C.black]=0x0E171E,[C.gray]=0x1B2B35,[C.lightGray]=0x99AAB3,
-        [C.white]=0xE8F0F1,[C.cyan]=0x5AD7C6,[C.blue]=0x294B58,[C.lime]=0xA1D9B1
+        [C.white]=0xE8F0F1,[C.cyan]=0x5AD7C6,[C.blue]=0x294B58,[C.lime]=0xA1D9B1,
+        [C.red]=0x294B58,[C.orange]=0x447B82,[C.yellow]=0x5AD7C6
     }
     for color,rgb in pairs(elegant) do
         oldPalette[color]={term.getPaletteColor(color)}
@@ -402,10 +403,64 @@ local art={
     "  112222211  ",
     "    11111    "
 }
-local function recordArt()
+-- Dedicated terminal palette slots for record art. The UI keeps its own colors.
+-- Resolve collisions in the current library, so the first 16 tracks get unique themes.
+local discThemes={
+    {0x722F3B,0xDF5A62,0xFFD6A5}, -- rose
+    {0x275D44,0x55BD80,0xD6F5B7}, -- evergreen
+    {0x634822,0xE6B354,0xFFF0AF}, -- gold
+    {0x244968,0x62A9DF,0xD7EEFF}, -- sapphire
+    {0x523D72,0xA483E5,0xE8D9FF}, -- violet
+    {0x723E25,0xE88B52,0xFFE1B8}, -- copper
+    {0x255C5C,0x4FC1B1,0xD6FFF0}, -- turquoise
+    {0x64294A,0xE06DA8,0xFFD9EA}, -- magenta
+    {0x464E26,0xA8BE59,0xEEF7BB}, -- olive
+    {0x32415A,0x819ECD,0xE8F0FF}, -- slate
+    {0x6B393D,0xE89A93,0xFFF1E6}, -- coral
+    {0x3C4973,0x8D8AED,0xE5E2FF}, -- indigo
+    {0x325541,0x80CFAE,0xE7FFF0}, -- mint
+    {0x625673,0xC7A6D9,0xFFF0FF}, -- lavender
+    {0x6C5332,0xD9C09C,0xFFF6D9}, -- champagne
+    {0x5B6540,0xCEDA8A,0xF4FFDF}  -- lime
+}
+local lastDiscTheme
+local function themeIndex(id)
+    local hash=0
+    for i=1,#id do hash=(hash*31+id:byte(i))%65521 end
+    return hash%#discThemes+1
+end
+local function recordTheme(song)
+    if not song then return nil end
+    local used={}
+    for _, entry in ipairs(songs) do
+        local index=themeIndex(entry.id)
+        local tries=0
+        while used[index] and tries<#discThemes do
+            index=index%#discThemes+1
+            tries=tries+1
+        end
+        used[index]=true
+        if entry.id==song.id then return index end
+    end
+    return themeIndex(song.id)
+end
+local function recordArt(song)
     local first=H>=20 and 1 or 2
     local last=H>=20 and #art or #art-1
     local colorMap={["1"]=P.panel,["2"]=P.selected,["3"]=P.accent}
+    if colored and oldPalette[C.red] and oldPalette[C.orange] and oldPalette[C.yellow] then
+        local index=recordTheme(song)
+        if index then
+            if index~=lastDiscTheme then
+                local theme=discThemes[index]
+                term.setPaletteColor(C.red,theme[1])
+                term.setPaletteColor(C.orange,theme[2])
+                term.setPaletteColor(C.yellow,theme[3])
+                lastDiscTheme=index
+            end
+            colorMap={["1"]=C.red,["2"]=C.orange,["3"]=C.yellow}
+        end
+    end
     local x0=math.floor((W-#art[1])/2)+1
     for i=first,last do
         for j=1,#art[i] do
@@ -455,8 +510,8 @@ local function renderPocket()
 
     if pocketPage=="now" then
         pocketHeader("NOW PLAYING",current and (state=="CONNECTING" and "LOAD" or "PLAY") or "READY")
-        recordArt()
         local song=current or t[selected] or previous
+        recordArt(song)
         local artist,name=splitTrack(song)
         local a,b=wrapTitle(name~="" and name or "Choose a song",W-4)
         center(H-9,a,P.text)
