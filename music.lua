@@ -61,6 +61,34 @@ pcall(function()
         end
     end
 end)
+-- Preserve saved playlist membership when repository filenames are corrected.
+local renamedTracks = {
+    ["ATWA - System of a Down.dfpwm"] = "System of a Down - ATWA.dfpwm",
+    ["Aerials - System of a Down.dfpwm"] = "System of a Down - Aerials.dfpwm",
+    ["Back in Black - ACDC.dfpwm"] = "ACDC - Back in Black.dfpwm",
+    ["Cant Hold Us - Mackle More.dfpwm"] = "Macklemore & Ryan Lewis - Can't Hold Us.dfpwm",
+    ["Duvet - boa.dfpwm"] = "bôa - Duvet.dfpwm",
+    ["Hypnotise - System of a Down.dfpwm"] = "System of a Down - Hypnotize.dfpwm",
+    ["Sombody I Used to Know -KimbraGotye .dfpwm"] = "Gotye feat. Kimbra - Somebody That I Used to Know.dfpwm",
+    ["Super massive black hole - Muse.dfpwm"] = "Muse - Supermassive Black Hole.dfpwm",
+    ["Teenagers - My Chemical Romance.dfpwm"] = "My Chemical Romance - Teenagers.dfpwm",
+    ["Toxicity - System of a Down.dfpwm"] = "System of a Down - Toxicity.dfpwm",
+    ["Wicked Game - Chris Isaak.dfpwm"] = "Chris Isaak - Wicked Game.dfpwm",
+    ["Zombie - The Cranberries.dfpwm"] = "The Cranberries - Zombie.dfpwm",
+}
+local function migrateTrackIds(ids)
+    for old, new in pairs(renamedTracks) do
+        if ids[old] ~= nil then
+            if ids[new] == nil then ids[new] = ids[old] end
+            ids[old] = nil
+        end
+    end
+end
+for _, ids in pairs(config.lists) do
+    if type(ids) == "table" then migrateTrackIds(ids) end
+end
+migrateTrackIds(config.christmasAdd)
+migrateTrackIds(config.christmasHide)
 local message = ""
 local function save()
     local ok = pcall(function()
