@@ -46,7 +46,7 @@ local function holiday(file)
     return false
 end
 
-local config = {lists={}, christmasAdd={}, christmasHide={}, volume=1, shuffle=false, loop="off"}
+local config = {lists={}, christmasAdd={}, christmasHide={}, volume=1, shuffle=false, loop="off", genreCatalogVersion=0}
 pcall(function()
     if fs.exists(CONFIG) then
         local h = assert(fs.open(CONFIG, "r"))
@@ -55,6 +55,7 @@ pcall(function()
             for _, k in ipairs({"lists","christmasAdd","christmasHide"}) do
                 if type(data[k]) == "table" then config[k] = data[k] end
             end
+            if type(data.genreCatalogVersion) == "number" then config.genreCatalogVersion = data.genreCatalogVersion end
             if type(data.volume) == "number" then config.volume = clamp(data.volume,0,3) end
             config.shuffle = data.shuffle == true
             if data.loop == "all" or data.loop == "one" then config.loop = data.loop end
@@ -96,6 +97,84 @@ local function save()
         h.write(textutils.serialize(config)); h.close()
     end)
     if not ok then message = "Could not save local settings." end
+end
+-- Seed editable genre playlists once, preserving any existing custom membership.
+-- Christmas remains the existing automatic holiday playlist.
+local genreDefaults = {
+    ["Metal & Rock"] = {
+        "ACDC - Back in Black.dfpwm",
+        "Avenged Sevenfold - Hail To The King [Official Music Video].dfpwm",
+        "System Of A Down - I-E-A-I-A-I-O .dfpwm",
+        "System of a Down - ATWA.dfpwm",
+        "System of a Down - Aerials.dfpwm",
+        "System of a Down - Hypnotize.dfpwm",
+        "System of a Down - Toxicity.dfpwm",
+    },
+    ["Alternative Rock"] = {
+        "Everything In Its Right Place.dfpwm",
+        "Imagine Dragons - Bones (Official Music Video).dfpwm",
+        "Muse - Supermassive Black Hole.dfpwm",
+        "My Chemical Romance - Teenagers.dfpwm",
+        "Måneskin - OFF MY FACE.dfpwm",
+        "Stuck In the Sound - Lets Go [Official Video].dfpwm",
+        "The Cranberries - Zombie.dfpwm",
+        "bôa - Duvet.dfpwm",
+    },
+    ["Pop & Chill"] = {
+        "Chris Isaak - Wicked Game.dfpwm",
+        "Faouzia - Unethical (MAPHRA Vocal Cover).dfpwm",
+        "Gotye feat. Kimbra - Somebody That I Used to Know.dfpwm",
+        "Joji - PIXELATED KISSES.dfpwm",
+        "Vanessa Carlton - A Thousand Miles.dfpwm",
+    },
+    ["Hip-Hop"] = {
+        "Gorillaz - Feel Good Inc..dfpwm",
+        "King Von - Armed & Dangerous (Official Video).dfpwm",
+        "Macklemore & Ryan Lewis - Can't Hold Us.dfpwm",
+        "Twenty One Pilots - Stressed Out (Lyrics).dfpwm",
+    },
+    ["Dance & Electronic"] = {
+        "Gorillaz - DARE.dfpwm",
+        "Homeless in Heathrow.dfpwm",
+        "Moliy , Silent Addy - Shake it to the max (Official Lyrics)..dfpwm",
+    },
+    ["Oldies"] = {
+        "Ray Charles - Hit The Road Jack (Official Lyrics Video).dfpwm",
+        "Tennessee Ernie Ford - 16 Tons.dfpwm",
+    },
+    ["Soundtracks"] = {
+        "Hes a Pirate.dfpwm",
+        "Rewrite Sonic - cool part - VS Rewrite_ ROUND 2.dfpwm",
+        "Theme from Black Sails.dfpwm",
+    },
+    ["Traditional"] = {
+        "Erika A German WW2 marching song.dfpwm",
+        "Hava Nagila No Singing.dfpwm",
+        "Havah Nagilah (Live).dfpwm",
+    },
+    ["Unsorted"] = {
+        "Cold Steel.dfpwm",
+        "I Aint the One.dfpwm",
+        "pompa.dfpwm",
+    },
+}
+if config.genreCatalogVersion < 1 then
+    for name, files in pairs(genreDefaults) do
+        local target = name
+        for existing, ids in pairs(config.lists) do
+            if type(existing) == "string" and type(ids) == "table"
+                and existing:lower() == name:lower() then
+                target = existing
+                break
+            end
+        end
+        if type(config.lists[target]) ~= "table" then config.lists[target] = {} end
+        for _, file in ipairs(files) do
+            config.lists[target][file] = true
+        end
+    end
+    config.genreCatalogVersion = 1
+    save()
 end
 local songs, libraryState = {}, "Loading"
 local function loadSongs()
