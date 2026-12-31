@@ -46,7 +46,7 @@ local function holiday(file)
     return false
 end
 
-local config = {lists={}, christmasAdd={}, christmasHide={}, volume=1, shuffle=false, loop="off", genreCatalogVersion=0}
+local config = {lists={}, christmasAdd={}, christmasHide={}, volume=1, shuffle=false, loop="off", genreCatalogVersion=0, sortBy="title"}
 pcall(function()
     if fs.exists(CONFIG) then
         local h = assert(fs.open(CONFIG, "r"))
@@ -57,6 +57,7 @@ pcall(function()
             end
             if type(data.genreCatalogVersion) == "number" then config.genreCatalogVersion = data.genreCatalogVersion end
             if type(data.volume) == "number" then config.volume = clamp(data.volume,0,3) end
+            if data.sortBy == "artist" then config.sortBy = "artist" end
             config.shuffle = data.shuffle == true
             if data.loop == "all" or data.loop == "one" then config.loop = data.loop end
         end
@@ -64,6 +65,14 @@ pcall(function()
 end)
 -- Preserve saved playlist membership when repository filenames are corrected.
 local renamedTracks = {
+    ["Blue Moon - Frank Sinatra.dfpwm"] = "Frank Sinatra - Blue Moon.dfpwm",
+    ["I Don't Want To Set The World On Fire-The Ink Spots.dfpwm"] = "The Ink Spots - I Don't Want to Set the World on Fire.dfpwm",
+    ["Anything Goes.dfpwm"] = "Cole Porter - Anything Goes.dfpwm",
+    ["Big Iron.dfpwm"] = "Marty Robbins - Big Iron.dfpwm",
+    ["The Wanderer.dfpwm"] = "Dion - The Wanderer.dfpwm",
+    ["Uranium Fever.dfpwm"] = "Elton Britt - Uranium Fever.dfpwm",
+    ["Everything In Its Right Place.dfpwm"] = "Radiohead - Everything in Its Right Place.dfpwm",
+    ["Homeless in Heathrow.dfpwm"] = "Fartbarf - Homeless in Heathrow.dfpwm",
     ["ATWA - System of a Down.dfpwm"] = "System of a Down - ATWA.dfpwm",
     ["Aerials - System of a Down.dfpwm"] = "System of a Down - Aerials.dfpwm",
     ["Back in Black - ACDC.dfpwm"] = "ACDC - Back in Black.dfpwm",
@@ -111,7 +120,7 @@ local genreDefaults = {
         "System of a Down - Toxicity.dfpwm",
     },
     ["Alternative Rock"] = {
-        "Everything In Its Right Place.dfpwm",
+        "Radiohead - Everything in Its Right Place.dfpwm",
         "Imagine Dragons - Bones (Official Music Video).dfpwm",
         "Muse - Supermassive Black Hole.dfpwm",
         "My Chemical Romance - Teenagers.dfpwm",
@@ -135,7 +144,7 @@ local genreDefaults = {
     },
     ["Dance & Electronic"] = {
         "Gorillaz - DARE.dfpwm",
-        "Homeless in Heathrow.dfpwm",
+        "Fartbarf - Homeless in Heathrow.dfpwm",
         "Moliy , Silent Addy - Shake it to the max (Official Lyrics)..dfpwm",
     },
     ["Oldies"] = {
@@ -158,8 +167,8 @@ local genreDefaults = {
         "pompa.dfpwm",
     },
 }
-if config.genreCatalogVersion < 1 then
-    for name, files in pairs(genreDefaults) do
+local function seedGenres(defaults)
+    for name, files in pairs(defaults) do
         local target = name
         for existing, ids in pairs(config.lists) do
             if type(existing) == "string" and type(ids) == "table"
@@ -173,10 +182,76 @@ if config.genreCatalogVersion < 1 then
             config.lists[target][file] = true
         end
     end
+end
+if config.genreCatalogVersion < 1 then
+    seedGenres(genreDefaults)
     config.genreCatalogVersion = 1
     save()
 end
+local genreAdditions = {
+    ["Oldies"] = {
+        "Cole Porter - Anything Goes.dfpwm",
+        "Frank Sinatra - Blue Moon.dfpwm",
+        "Dean Martin - Ain't That A Kick In The Head.dfpwm",
+        "The Ink Spots - I Don't Want to Set the World on Fire.dfpwm",
+        "The Ink Spots - It's All Over But The Crying.dfpwm",
+        "Marty Robbins - Big Iron.dfpwm",
+        "Elton Britt - Uranium Fever.dfpwm",
+        "John Denver - Take Me Home, Country Roads.dfpwm",
+        "Dion - The Wanderer.dfpwm",
+    },
+    ["Fallout Radio"] = {
+        "Cole Porter - Anything Goes.dfpwm",
+        "Frank Sinatra - Blue Moon.dfpwm",
+        "Dean Martin - Ain't That A Kick In The Head.dfpwm",
+        "The Ink Spots - I Don't Want to Set the World on Fire.dfpwm",
+        "The Ink Spots - It's All Over But The Crying.dfpwm",
+        "Marty Robbins - Big Iron.dfpwm",
+        "Elton Britt - Uranium Fever.dfpwm",
+        "Dion - The Wanderer.dfpwm",
+        "Tennessee Ernie Ford - 16 Tons.dfpwm",
+    },
+    ["Country & Western"] = {
+        "Marty Robbins - Big Iron.dfpwm",
+        "Elton Britt - Uranium Fever.dfpwm",
+        "John Denver - Take Me Home, Country Roads.dfpwm",
+        "Tennessee Ernie Ford - 16 Tons.dfpwm",
+    },
+    ["Jazz & Swing"] = {
+        "Cole Porter - Anything Goes.dfpwm",
+        "Frank Sinatra - Blue Moon.dfpwm",
+        "Dean Martin - Ain't That A Kick In The Head.dfpwm",
+        "The Ink Spots - I Don't Want to Set the World on Fire.dfpwm",
+        "The Ink Spots - It's All Over But The Crying.dfpwm",
+    },
+}
+if config.genreCatalogVersion < 2 then
+    seedGenres(genreAdditions)
+    config.genreCatalogVersion = 2
+    save()
+end
 local songs, libraryState = {}, "Loading"
+local function splitTrack(song)
+    if not song then return "", "" end
+    local artist, name=song.name:match("^(.-) %- (.+)$")
+    if artist then return artist,name end
+    return "",song.name
+end
+local function sortKey(s)
+    return (s:lower():gsub("ô","o"):gsub("å","a"):gsub("Å","a"):gsub("Ô","o"))
+end
+local function sortSongs()
+    table.sort(songs, function(a,b)
+        local aa, at = splitTrack(a)
+        local ba, bt = splitTrack(b)
+        local ak = sortKey(config.sortBy == "artist" and (aa ~= "" and aa or at) or at)
+        local bk = sortKey(config.sortBy == "artist" and (ba ~= "" and ba or bt) or bt)
+        if ak ~= bk then return ak < bk end
+        local an, bn = sortKey(a.name), sortKey(b.name)
+        if an ~= bn then return an < bn end
+        return a.id < b.id
+    end)
+end
 local function loadSongs()
     local ok, files = pcall(function()
         local r, err = http.get(API, {["Accept"]="application/vnd.github+json",
@@ -199,7 +274,7 @@ local function loadSongs()
         for _, file in ipairs(ok and files or fallback) do
             songs[#songs+1] = {id=file, name=title(file), url=RAW..encode(file)}
         end
-        table.sort(songs, function(a,b) return a.name:lower()<b.name:lower() end)
+        sortSongs()
     end
     libraryState = ok and "LIVE" or "CACHED"
     return ok
@@ -452,16 +527,22 @@ local function toggleShuffle()
     if current and config.shuffle then shuffleTail(queueIndex+1) end
     save()
 end
+local function toggleSort()
+    local old = tracks(view)[selected]
+    config.sortBy = config.sortBy == "title" and "artist" or "title"
+    sortSongs()
+    selected, songScroll = 1, 0
+    if old then
+        for i, song in ipairs(tracks(view)) do
+            if song.id == old.id then selected = i; songScroll = math.max(0, i-1); break end
+        end
+    end
+    save(); message = "Sorted by "..config.sortBy
+end
 local function toggleLoop()
     config.loop=({off="all",all="one",one="off"})[config.loop]; save()
 end
 local side, top, rows, listRows=0,0,0,0
-local function splitTrack(song)
-    if not song then return "", "" end
-    local artist, name=song.name:match("^(.-) %- (.+)$")
-    if artist then return artist,name end
-    return "",song.name
-end
 local function setPage(page)
     pocketPage=page
     message=""
@@ -696,6 +777,10 @@ local function renderPocket()
         draw(2,9,"Repeat",P.text)
         draw(W-4,9,config.loop:upper(),config.loop~="off" and P.accent or P.muted)
         hit(1,9,W,toggleLoop)
+        draw(2,11,"Sort by",P.text)
+        local sortLabel = config.sortBy == "artist" and "ARTIST" or "TITLE"
+        draw(W-#sortLabel,11,sortLabel,P.accent)
+        hit(1,11,W,toggleSort)
         clearLink(2,12,"Refresh library",refresh,P.accent)
         clearLink(2,14,"Quit player",function() running=false; stop() end,P.muted)
         if message~="" then center(H-2,message,P.muted) end
@@ -769,7 +854,8 @@ local function render()
     x=button(x,H-2,"Loop "..config.loop:upper(),toggleLoop,config.loop~="off")
     x=button(x,H-2,"Quit",function() running=false; stop() end)
     draw(1,H-1,message~="" and message or (current and "Queue: "..queueName.." "..queueIndex.."/"..#queue or "Click a song, then Play."),P.muted,P.bg,W)
-    draw(1,H,"Enter Play | S Stop | Tab Lists | Q Quit",P.muted,P.bg,W)
+    draw(1,H,"A Sort: "..config.sortBy.." | Enter Play | Q Quit",P.muted,P.bg,W)
+    hit(1,H,math.min(W,16),toggleSort)
 end
 local function moveSong(delta)
     local n=#tracks(view)
@@ -821,6 +907,7 @@ local function gui()
             if ch=="q" then running=false; stop()
             elseif ch=="s" then stop()
             elseif ch=="l" and W<38 then setPage("lists")
+            elseif ch=="a" then toggleSort()
             elseif ch=="r" then refresh()
             elseif ch=="n" then createList()
             elseif ch=="a" then addSelected()
