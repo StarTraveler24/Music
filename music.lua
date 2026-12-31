@@ -1,4 +1,4 @@
--- MUSIC PLAYER v6 | Pocket-first, individual record colors
+-- MUSIC PLAYER v7 | Pocket-first, synchronized listening parties
 -- Streams user-managed DFPWM files; playlists are saved on this computer.
 local dfpwm = require("cc.audio.dfpwm")
 local speaker = peripheral.find("speaker")
@@ -350,6 +350,60 @@ local queue, queueIndex, queueName = {}, 0, ""
 local current, previous, state = nil, nil, "STOPPED"
 local revision, running = 0, true
 local function uiUpdate() os.queueEvent("music_render") end
+-- Party packets carry only a library track ID and playback clock, never audio.
+-- All devices use their own existing library and speaker.
+local PARTY_PROTOCOL, PARTY_CHANNEL = "mcnet.music.party.v1", 43817
+local PARTY_TIMEOUT, PARTY_LEAD = 10000, 4000
+local party = {role="solo", members={}, count=1}
+local function nowMs() return os.epoch("utc") end
+local function partySend(kind, fields)
+    if not party.modem or not party.code then return false end
+    local packet={protocol=PARTY_PROTOCOL, code=party.code, kind=kind, sender=os.getComputerID()}
+    for k,v in pairs(fields or {}) do packet[k]=v end
+    local ok=pcall(party.modem.transmit,PARTY_CHANNEL,PARTY_CHANNEL,packet)
+    return ok
+end
+local function partyOpen()
+    local candidate, candidateName
+    for _, n in ipairs(peripheral.getNames()) do
+        local m=peripheral.wrap(n)
+        if m and m.isWireless and m.transmit and m.open and m.isOpen and m.close then
+            local ok, wireless=pcall(m.isWireless)
+            if ok and wireless then
+                candidate,candidateName=m,n
+                if n:lower():find("ender",1,true) then break end
+            end
+        end
+    end
+    if not candidate then return false, "Connect a wireless or Ender Modem." end
+    local wasOpen
+    local ok=pcall(function()
+        wasOpen=candidate.isOpen(PARTY_CHANNEL)
+        candidate.open(PARTY_CHANNEL)
+    end)
+    if not ok then return false,"Could not open party modem." end
+    party.modem,party.modemName,party.ownsChannel=candidate,candidateName,not wasOpen
+    return true
+end
+local function partyClose()
+    if party.modem and party.ownsChannel then pcall(party.modem.close,PARTY_CHANNEL) end
+    party={role="solo",members={},count=1}
+end
+local function hostUpdate()
+    if party.role~="host" then return end
+    party.seq=party.seq+1
+    party.track=current and current.id or false
+    party.startAt=current and nowMs()+PARTY_LEAD or 0
+end
+local function partyAllowed()
+    if party.role=="guest" or party.role=="joining" then
+        message="Host controls playback. Leave to play solo."
+        uiUpdate()
+        return false
+    end
+    return true
+end
+
 local function nextRevision()
     revision=revision+1
     os.queueEvent("music_command")
@@ -359,6 +413,7 @@ local function stop()
     current=nil
     state="STOPPED"
     speaker.stop()
+    hostUpdate()
     nextRevision()
 end
 local function startIndex(i)
@@ -366,6 +421,7 @@ local function startIndex(i)
     queueIndex=i; current=queue[i]; previous=current
     state="CONNECTING"; message=""
     speaker.stop()
+    hostUpdate()
     nextRevision()
 end
 local function shuffleTail(first)
@@ -375,6 +431,7 @@ local function shuffleTail(first)
     end
 end
 local function playSelected()
+    if not partyAllowed() then return end
     local t=tracks(view)
     if not t[selected] then message="No song selected."; return end
     queue=t; queueName=view
@@ -386,6 +443,7 @@ local function playSelected()
     startIndex(index)
 end
 local function skip(dir, automatic)
+    if not partyAllowed() then return end
     if not current then
         if not automatic then playSelected() end
         return
@@ -400,6 +458,186 @@ local function skip(dir, automatic)
     startIndex(nextIndex)
 end
 
+local function leaveParty(notify)
+    if notify~=false then
+        if party.role=="host" then partySend("closed")
+        elseif party.role=="guest" then partySend("leave") end
+    end
+    partyClose()
+    stop()
+    queue,queueIndex,queueName={},0,""
+end
+local function createParty()
+    if party.role~="solo" then return end
+    local ok,why=partyOpen()
+    if not ok then message=why; return end
+    party.role="host"
+    -- Host ID makes simultaneous room codes from different devices distinct.
+    party.code=tostring(os.getComputerID()).."-"..string.format("%06d",math.random(0,999999))
+    party.seq=0
+    party.count=1
+    if current then startIndex(queueIndex) else hostUpdate(); nextRevision() end
+    message="Share this code with your friends."
+end
+local function joinParty(code)
+    if party.role~="solo" then return end
+    local host=code:match("^(%d+)%-%d%d%d%d%d%d$")
+    if not host or #code>20 then message="Enter the host's full party code."; return end
+    if tonumber(host)==os.getComputerID() then message="Use a different device to join."; return end
+    local ok,why=partyOpen()
+    if not ok then message=why; return end
+    stop()
+    party.role,party.code,party.host="joining",code,tonumber(host)
+    party.lastSeen=nowMs()
+    party.seq=-1
+    partySend("join")
+    message="Finding party..."
+end
+local function snapshot()
+    if party.role~="host" then return end
+    local n=1
+    for id,seen in pairs(party.members) do
+        if nowMs()-seen>PARTY_TIMEOUT then party.members[id]=nil else n=n+1 end
+    end
+    party.count=n
+    partySend("state",{seq=party.seq,track=party.track,startAt=party.startAt,count=n})
+end
+local function acceptSnapshot(p)
+    if p.sender~=party.host or type(p.seq)~="number" or p.seq<0 or p.seq%1~=0
+        or p.seq>1e9 or p.seq<party.seq or type(p.startAt)~="number"
+        or p.startAt~=p.startAt or p.startAt>nowMs()+30000
+        or (p.track~=false and (type(p.track)~="string" or #p.track>255 or p.startAt<=0)) then return end
+    party.lastSeen=nowMs()
+    party.role="guest"
+    if type(p.count)=="number" and p.count>=1 and p.count<=10000 then party.count=math.floor(p.count) end
+    if p.seq==party.seq then return end
+    party.seq,party.track,party.startAt=p.seq,p.track,p.startAt
+    speaker.stop()
+    current=nil
+    queue,queueIndex,queueName={},0,"Party"
+    state="WAITING"
+    message=""
+    if p.track then
+        for _, song in ipairs(songs) do
+            if song.id==p.track then current=song; break end
+        end
+        if current then
+            queue,queueIndex={current},1
+            previous=current
+            state="SYNCING"
+        else
+            message="Track unavailable. Refresh library, then rejoin."
+        end
+    end
+    nextRevision()
+end
+local function partyNetwork()
+    local timer=os.startTimer(1)
+    while running do
+        local e,a,b,c,p=os.pullEvent()
+        if party.role=="host" and e=="music_command" then
+            snapshot()
+        elseif e=="modem_message" and party.role~="solo" and a==party.modemName
+            and b==PARTY_CHANNEL and type(p)=="table" and p.protocol==PARTY_PROTOCOL
+            and p.code==party.code and type(p.sender)=="number" and p.sender%1==0
+            and p.sender>=0 and p.sender~=os.getComputerID() then
+            if party.role=="host" then
+                if p.kind=="join" or p.kind=="presence" then
+                    local fresh=not party.members[p.sender]
+                    -- Bound member storage, and answer repeat joins on the normal heartbeat.
+                    if not fresh or party.count<65 then
+                        party.members[p.sender]=nowMs()
+                        if fresh then snapshot(); uiUpdate() end
+                    end
+                elseif p.kind=="leave" then
+                    party.members[p.sender]=nil; snapshot(); uiUpdate()
+                end
+            elseif p.sender==party.host then
+                if p.kind=="state" then acceptSnapshot(p); uiUpdate()
+                elseif p.kind=="closed" then leaveParty(false); message="Host ended the party."; uiUpdate() end
+            end
+        elseif e=="timer" and a==timer then
+            timer=os.startTimer(1)
+            if party.role=="host" then snapshot(); uiUpdate()
+            elseif party.role=="joining" or party.role=="guest" then
+                if nowMs()-party.lastSeen>PARTY_TIMEOUT then
+                    local wasJoining=party.role=="joining"
+                    leaveParty(false)
+                    message=wasJoining and "Party not found. Check code and modem." or "Party connection lost."
+                    uiUpdate()
+                else partySend(party.role=="joining" and "join" or "presence") end
+            end
+        elseif e=="peripheral_detach" and party.role~="solo" and a==party.modemName then
+            leaveParty(false); message="Party modem disconnected."; uiUpdate()
+        end
+    end
+end
+
+-- DFPWM stores eight samples per byte at 48 kHz (6,000 bytes/s).
+-- Schedule half-second blocks against the server's UTC clock. Late listeners
+-- skip to the next block boundary instead of starting the whole song over.
+local PARTY_BYTES, PARTY_BLOCK_MS = 3000, 500
+local function waitUntil(when,token)
+    while running and token==revision and nowMs()<when do
+        local timer=os.startTimer(math.max(0.05,(when-nowMs())/1000))
+        while running and token==revision do
+            local e,id=os.pullEvent()
+            if e=="timer" and id==timer then break end
+        end
+        if os.cancelTimer then os.cancelTimer(timer) end
+    end
+    return running and token==revision
+end
+local function syncPlayback(response,token,startAt)
+    local decoder=dfpwm.make_decoder()
+    local offset=0
+    local started=false
+    local function discardTo(target)
+        while token==revision and offset<target do
+            local part=response.read(math.min(16384,target-offset))
+            if not part or #part==0 then return false end
+            offset=offset+#part
+            -- Warm the DFPWM decoder using a small tail at the new position.
+            if offset==target then decoder(part:sub(-1000)) end
+        end
+        return token==revision
+    end
+    local function catchUp()
+        local blocks=math.max(0,math.ceil((nowMs()-startAt+150)/PARTY_BLOCK_MS))
+        local target=blocks*PARTY_BYTES
+        if target>offset then return discardTo(target) end
+        return true
+    end
+    state="SYNCING"; uiUpdate()
+    if nowMs()>startAt and not catchUp() then return end
+    while running and token==revision do
+        local due=startAt+offset/6
+        if nowMs()>due+750 then
+            speaker.stop()
+            started=false
+            decoder=dfpwm.make_decoder()
+            if not catchUp() then return end
+            due=startAt+offset/6
+        end
+        local chunk=response.read(PARTY_BYTES)
+        if not chunk or #chunk==0 then
+            waitUntil(due+100,token)
+            return
+        end
+        local buffer=decoder(chunk)
+        -- Only queue a little early to avoid cumulative buffer lead.
+        if not waitUntil(due-(started and 100 or 0),token) then return end
+        while running and token==revision do
+            if speaker.playAudio(buffer,config.volume) then break end
+            os.pullEvent()
+        end
+        if not running or token~=revision then return end
+        if state~="PLAYING" then state="PLAYING"; uiUpdate() end
+        started=true
+        offset=offset+#chunk
+    end
+end
+
 -- The playback worker and GUI receive the same events through parallel.
 -- Volume changes apply to the next audio buffer; stop/next interrupt the queue.
 local function worker()
@@ -408,12 +646,14 @@ local function worker()
             os.pullEvent("music_command")
         else
             local song, token = current, revision
+            local syncAt=party.role~="solo" and party.startAt or nil
             local response
             local ok, err=pcall(function()
                 local why
                 response,why=http.get(song.url,nil,true)
                 if not response then error(why or "Unable to load song") end
                 if token~=revision then return end
+                if syncAt then syncPlayback(response,token,syncAt); return end
                 state="PLAYING"; uiUpdate()
                 local decoder=dfpwm.make_decoder()
                 while token==revision do
@@ -436,7 +676,13 @@ local function worker()
             end)
             if response then pcall(response.close) end
             if token==revision then
-                if not ok then
+                if party.role=="guest" then
+                    state="WAITING"
+                    if not ok then message="Playback failed: "..tostring(err) end
+                    uiUpdate()
+                    -- Only a new host sequence (or leaving) advances this listener.
+                    while running and token==revision do os.pullEvent("music_command") end
+                elseif not ok then
                     stop(); message="Playback failed: "..tostring(err); uiUpdate()
                 else
                     skip(1,true)
@@ -554,6 +800,7 @@ local function refresh()
     if loadSongs() then message="Song library updated." else message="GitHub unavailable; using saved list." end
 end
 local function toggle()
+    if not partyAllowed() then return end
     if current then stop() else playSelected() end
 end
 local function changeVolume(delta)
@@ -721,6 +968,42 @@ local function scrollControls(count,offset,visible,change)
         center(H-4,range,P.muted)
     end
 end
+local function openPartyPage()
+    pocketPage="party"; message=""
+end
+local function closePartyPage()
+    pocketPage="more"; message=""
+end
+local function promptJoin()
+    local code=prompt("Join party - enter code")
+    if code~="" then joinParty(code) end
+    pocketPage="party"
+end
+local function renderParty()
+    draw(1,1," LISTENING PARTY",P.accent,P.panel,W)
+    clearLink(2,3,"< Back",closePartyPage,P.muted)
+    if party.role=="solo" then
+        center(5,"Listen together",P.text)
+        centeredLink(7,"[H] Create party",createParty,P.accent)
+        centeredLink(9,"[J] Join party",promptJoin,P.accent)
+        center(11,"Wireless modem required",P.muted)
+        if H>=16 then center(12,"Ender modem for distance",P.muted) end
+    else
+        center(5,party.role=="host" and "HOSTING" or party.role=="guest" and "LISTENING" or "CONNECTING",P.accent)
+        center(6,"Party code:",P.muted)
+        center(7,party.code,P.text)
+        center(9,party.role=="joining" and "Waiting for host..." or tostring(party.count).." listening",P.positive)
+        center(10,current and current.name or "Waiting for a track",P.text)
+        if H>=16 then center(11,party.role=="host" and "You control the queue" or "Host controls playback",P.muted) end
+        centeredLink(math.min(13,H-3),party.role=="host" and "[L] End party" or "[L] Leave party",function()
+            leaveParty()
+            message="Party closed. Solo mode."
+        end,P.accent)
+    end
+    if message~="" then center(H-2,message,P.muted) end
+    center(H,"P Back  |  Q Quit",P.muted)
+end
+
 local function renderPocket()
     side=0
     top=4
@@ -734,7 +1017,7 @@ local function renderPocket()
     listScroll=clamp(listScroll,0,math.max(0,#list-listRows))
 
     if pocketPage=="now" then
-        pocketHeader("NOW PLAYING",current and (state=="CONNECTING" and "LOAD" or "PLAY") or "READY")
+        pocketHeader(party.role=="solo" and "NOW PLAYING" or "PARTY / NOW",current and (state=="PLAYING" and "PLAY" or state=="WAITING" and "WAIT" or "SYNC") or "READY")
         local song=current or t[selected] or previous
         recordArt(song)
         local artist,name=splitTrack(song)
@@ -742,8 +1025,8 @@ local function renderPocket()
         center(H-9,a,P.text)
         center(H-8,b,P.text)
         center(H-7,artist,P.muted)
-        local context=current and (queueName.."  "..queueIndex.."/"..#queue)
-            or (view.."  "..#t.." tracks")
+        local context=party.role~="solo" and ((party.role=="host" and "Host" or "Party").." - "..party.count.." listening")
+            or (current and (queueName.."  "..queueIndex.."/"..#queue) or (view.."  "..#t.." tracks"))
         center(H-6,context,P.muted)
         clearLink(3,H-4,"|<",function() skip(-1,false) end,P.accent)
         local label=current and " STOP " or " PLAY "
@@ -751,7 +1034,7 @@ local function renderPocket()
         draw(x,H-4,label,P.selectedText,P.selected)
         hit(x,H-4,#label,toggle)
         clearLink(W-3,H-4,">|",function() skip(1,false) end,P.accent)
-        if state=="CONNECTING" then center(H-3,"Connecting...",P.muted) end
+        if state=="CONNECTING" or state=="SYNCING" then center(H-3,"Synchronizing...",P.muted) end
         if message~="" then center(H-2,message,P.muted) end
 
     elseif pocketPage=="songs" then
@@ -819,7 +1102,8 @@ local function renderPocket()
         draw(W-#sortLabel,11,sortLabel,P.accent)
         hit(1,11,W,toggleSort)
         clearLink(2,12,"Refresh library",refresh,P.accent)
-        clearLink(2,14,"Quit player",function() running=false; stop() end,P.muted)
+        clearLink(2,13,party.role=="solo" and "Listening party >" or "Party: "..party.role.." >",openPartyPage,P.accent)
+        clearLink(2,14,"Quit player",function() running=false; leaveParty() end,P.muted)
         if message~="" then center(H-2,message,P.muted) end
     end
     nav()
@@ -827,9 +1111,10 @@ end
 local function render()
     W,H=term.getSize(); buttons={}
     term.setBackgroundColor(P.bg); term.clear(); term.setCursorBlink(false)
+    if pocketPage=="party" and W>=24 and H>=14 then renderParty(); return end
     if W>=24 and H>=18 and W<38 then renderPocket(); return end
     if W<38 or H<14 then
-        draw(1,1,"Music v5",P.accent)
+        draw(1,1,"Music v7",P.accent)
         draw(1,3,"Screen too small. Need 24x18.")
         draw(1,4,"Press Q to quit.")
         return
@@ -842,8 +1127,8 @@ local function render()
     selected=clamp(selected,1,math.max(1,#t))
     songScroll=clamp(songScroll,0,math.max(0,#t-rows))
     listScroll=clamp(listScroll,0,math.max(0,#list-listRows))
-    draw(1,1," MUSIC / PLAYER",P.accent,P.panel,W)
-    local status=libraryState.."  "..#songs.." tracks"
+    draw(1,1,party.role=="solo" and " MUSIC / PLAYER" or " MUSIC / PARTY",P.accent,P.panel,W)
+    local status=party.role~="solo" and (party.role:upper().." / "..party.count) or (libraryState.."  "..#songs.." tracks")
     draw(W-#status,1,status,P.positive,P.panel)
     draw(1,2," PLAYLISTS",P.muted,P.bg,side)
     draw(contentX,2,view.."  ("..#t..")",P.accent,P.bg,contentWidth)
@@ -889,10 +1174,11 @@ local function render()
     x=1
     x=button(x,H-2,config.shuffle and "Shuffle ON" or "Shuffle OFF",toggleShuffle,config.shuffle)
     x=button(x,H-2,"Loop "..config.loop:upper(),toggleLoop,config.loop~="off")
-    x=button(x,H-2,"Quit",function() running=false; stop() end)
+    x=button(x,H-2,"Quit",function() running=false; leaveParty() end)
     draw(1,H-1,message~="" and message or (current and "Queue: "..queueName.." "..queueIndex.."/"..#queue or "Click a song, then Play."),P.muted,P.bg,W)
-    draw(1,H,"A Sort: "..config.sortBy.." | Enter Play | Q Quit",P.muted,P.bg,W)
-    hit(1,H,math.min(W,16),toggleSort)
+    draw(1,H,"[P] Party  |  [A] Sort  |  Q Quit",P.muted,P.bg,W)
+    hit(1,H,9,openPartyPage)
+    hit(14,H,8,toggleSort)
 end
 local function moveSong(delta)
     local n=#tracks(view)
@@ -922,7 +1208,9 @@ local function gui()
         elseif e=="mouse_scroll" then
             if (W<38 and pocketPage=='lists') or (W>=38 and b<=side) then listScroll=listScroll+a elseif W>=38 or pocketPage=='songs' then songScroll=songScroll+a end
         elseif e=="key" then
-            if W<38 and pocketPage=="lists" and (a==keys.up or a==keys.down or a==keys.pageUp or a==keys.pageDown) then
+            if pocketPage=="party" then
+                if a==keys.escape or a==keys.tab then closePartyPage() end
+            elseif W<38 and pocketPage=="lists" and (a==keys.up or a==keys.down or a==keys.pageUp or a==keys.pageDown) then
                 local delta=(a==keys.up and -1) or (a==keys.down and 1)
                     or (a==keys.pageUp and -listRows) or listRows
                 listCursor=clamp(listCursor+delta,1,#names())
@@ -941,8 +1229,14 @@ local function gui()
             elseif a==keys.right then skip(1,false) end
         elseif e=="char" then
             local ch=a:lower()
-            if ch=="q" then running=false; stop()
-            elseif ch=="s" then stop()
+            if ch=="q" then running=false; leaveParty()
+            elseif ch=="p" then
+                if pocketPage=="party" then closePartyPage() else openPartyPage() end
+            elseif pocketPage=="party" then
+                if ch=="h" and party.role=="solo" then createParty()
+                elseif ch=="j" and party.role=="solo" then promptJoin()
+                elseif ch=="l" and party.role~="solo" then leaveParty(); message="Party closed. Solo mode." end
+            elseif ch=="s" then if partyAllowed() then stop() end
             elseif ch=="l" and W<38 then setPage("lists")
             elseif ch=="a" then toggleSort()
             elseif ch=="r" then refresh()
@@ -961,10 +1255,12 @@ end
 term.setBackgroundColor(P.bg); term.setTextColor(P.text); term.clear()
 term.setCursorPos(1,1); print("Loading music library...")
 loadSongs()
-local ok, err=pcall(function() parallel.waitForAny(gui,worker) end)
+local ok, err=pcall(function() parallel.waitForAny(gui,worker,partyNetwork) end)
+if party.role~="solo" then leaveParty() end
 speaker.stop()
 for color,rgb in pairs(oldPalette) do pcall(term.setPaletteColor,color,rgb[1],rgb[2],rgb[3]) end
 term.setBackgroundColor(colors.black); term.setTextColor(colors.white)
 term.clear(); term.setCursorPos(1,1)
 if not ok and tostring(err)~="Terminated" then print("Music player error: "..tostring(err))
 else print("Music player closed.") end
+

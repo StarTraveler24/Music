@@ -1,0 +1,215 @@
+-- Run with Lua 5.2+ (or texlua): texlua tests/party_sim.lua
+-- No network, no music files: synthetic byte buffers and a virtual UTC clock.
+local source=assert(io.open("music.lua","r")):read("*a")
+local clock=1000000
+local devices, queue, played, packets={}, {}, {}, {}
+local function enqueue(d,at,...)
+    queue[#queue+1]={d=d,at=at,args=table.pack(...)}
+end
+local function pump(to)
+    local steps=0
+    while true do
+        local i
+        for j,event in ipairs(queue) do
+            if event.at<=to and (not i or event.at<queue[i].at) then i=j end
+        end
+        if not i then break end
+        local event=table.remove(queue,i); clock=event.at
+        if coroutine.status(event.d.thread)~="dead" then
+            local ok,err=coroutine.resume(event.d.thread,table.unpack(event.args,1,event.args.n))
+            assert(ok,err)
+        end
+        steps=steps+1; assert(steps<100000,"runaway event loop")
+    end
+    clock=to
+end
+local function device(id,wireless,w,h)
+    local d={id=id,open={},sound={},stops=0,screen={},files={},timer=0,canceled={},reads=0}
+    devices[#devices+1]=d
+    local env=setmetatable({},{__index=_G}); env._G=env
+    local modem={
+        isWireless=function() return true end,
+        open=function(channel) d.open[channel]=true end,
+        isOpen=function(channel) return d.open[channel]==true end,
+        close=function(channel) d.open[channel]=nil end,
+        transmit=function(channel,reply,p)
+            packets[#packets+1]=p
+            for _,receiver in ipairs(devices) do
+                if d~=receiver and receiver.open[channel] and not d.mute and not receiver.mute then
+                    enqueue(receiver,clock+10,"modem_message","ender_modem",channel,reply,p,0)
+                end
+            end
+        end,
+    }
+    local speaker={stop=function() d.stops=d.stops+1 end,playAudio=function(buffer,vol)
+        d.sound[#d.sound+1]={at=clock,byte=buffer.first,volume=vol}
+        played[#played+1]={id=id,at=clock,byte=buffer.first}
+        return true
+    end}
+    env.peripheral={
+        find=function(t) if t=="speaker" then return speaker end end,
+        getNames=function() return wireless and {"speaker","ender_modem"} or {"speaker"} end,
+        wrap=function(n) return n=="ender_modem" and modem or speaker end,
+    }
+    env.require=function(n)
+        assert(n=="cc.audio.dfpwm")
+        return {make_decoder=function() return function(part) return {first=part:byte(1)} end end}
+    end
+    env.colors={black=1,gray=2,lightGray=3,white=4,cyan=5,blue=6,lime=7,red=8,orange=9,yellow=10}
+    env.term={getSize=function()return w,h end,isColor=function()return true end,
+        getPaletteColor=function()return 0,0,0 end,setPaletteColor=function()end,
+        setCursorPos=function(x,y) d.x=x; d.y=y end,
+        setCursorBlink=function() end,setBackgroundColor=function() end,setTextColor=function() end,
+        clear=function()d.screen={}end,write=function(s)
+            local row=d.screen[d.y] or string.rep(" ",w)
+            d.screen[d.y]=row:sub(1,d.x-1)..s..row:sub(d.x+#s)
+        end}
+    env.print=function(...)d.printed=table.concat({...}," ")end
+    env.fs={exists=function()return false end,open=function()return {write=function() end,close=function() end}end}
+    env.textutils={serialize=function() return "{}"end,unserializeJSON=function()
+        return {{type="file",name="Synthetic A.dfpwm"},{type="file",name="Synthetic B.dfpwm"}}
+    end}
+    env.http={get=function(url)
+        if url:find("api.github",1,true) then return {readAll=function()return "mock"end,close=function()end} end
+        assert(url:find("Synthetic%%20[AB]%.dfpwm"),"unexpected URL "..url)
+        d.reads=d.reads+1
+        local pos=0
+        return {close=function()end,read=function(n)
+            if pos>=120000 then return nil end
+            n=math.min(n,120000-pos)
+            -- Unique byte at each half-second boundary to verify late join offsets.
+            local data=string.char(math.floor(pos/3000)%250+1)..string.rep("\0",n-1)
+            pos=pos+n; return data
+        end}
+    end}
+    env.os={epoch=function()return clock end,getComputerID=function()return id end,
+        queueEvent=function(...)enqueue(d,clock,...)end,
+        startTimer=function(seconds)
+            d.timer=d.timer+1
+            enqueue(d,clock+math.floor(seconds*1000+0.5),"timer",d.timer)
+            return d.timer
+        end,cancelTimer=function(t)d.canceled[t]=true end,
+        pullEvent=function(filter)
+            while true do
+                local a=table.pack(coroutine.yield(filter))
+                if a[1]=="terminate" then error("Terminated",0) end
+                if a[1]~="timer" or not d.canceled[a[2]] then return table.unpack(a,1,a.n) end
+            end
+        end}
+    env.keys={enter=1,up=2,down=3,left=4,right=5,tab=6,pageUp=7,pageDown=8,escape=9}
+    env.read=function()
+        local _, value=env.os.pullEvent("test_input")
+        return value
+    end
+    env.parallel={waitForAny=function(...)
+        local tasks={}
+        local function resume(task,...)
+            local ok,filter=coroutine.resume(task.co,...)
+            assert(ok,filter); task.filter=filter
+            return coroutine.status(task.co)=="dead"
+        end
+        for _,fn in ipairs({...}) do
+            local task={co=coroutine.create(fn)}
+            tasks[#tasks+1]=task
+            if resume(task) then return end
+        end
+        while true do
+            local a=table.pack(coroutine.yield())
+            for _,task in ipairs(tasks) do
+                if not task.filter or task.filter==a[1] or a[1]=="terminate" then
+                    if resume(task,table.unpack(a,1,a.n)) then return end
+                end
+            end
+        end
+    end}
+    d.thread=coroutine.create(assert(load(source,"music.lua","t",env)))
+    local ok,err=coroutine.resume(d.thread); assert(ok,err)
+    assert(coroutine.status(d.thread)~="dead",d.printed or "player exited")
+    return d
+end
+local function key(d,ch) enqueue(d,clock,"char",ch); pump(clock) end
+local function input(d,s) enqueue(d,clock,"test_input",s); pump(clock) end
+local function has(d,s)
+    for _,line in pairs(d.screen) do if line:find(s,1,true) then return true end end
+    return false
+end
+local function statePacket(sender)
+    for i=#packets,1,-1 do
+        local p=packets[i]
+        if p.kind=="state" and p.sender==sender then return p end
+    end
+end
+local host=device(11,true,51,19)
+local guest=device(22,true,26,20)
+local late=device(33,true,51,19)
+local alone=device(44,false,26,20)
+key(alone,"p"); key(alone,"h")
+assert(has(alone,"Connect a wireless"),"missing modem handled")
+key(alone,"p"); key(alone," "); pump(clock+5)
+assert(#alone.sound>0,"solo playback works without modem")
+key(alone,"q")
+key(host,"p"); key(host,"h"); pump(clock+100)
+local initial=assert(statePacket(11))
+assert(initial.track==false and initial.seq==1)
+key(guest,"p"); key(guest,"j"); input(guest,initial.code); pump(clock+100)
+assert(has(guest,"LISTENING") and has(guest,"2 listening"),"guest joined")
+key(host,"p"); key(guest,"p")
+key(host," "); pump(clock+50)
+local first=assert(statePacket(11))
+assert(first.track=="Synthetic A.dfpwm" and first.startAt>clock)
+assert(#host.sound==0 and #guest.sound==0,"future start honored")
+pump(first.startAt+100)
+assert(#host.sound==1 and #guest.sound==1,"both played")
+assert(math.abs(host.sound[1].at-guest.sound[1].at)<=50,"host guest start timing")
+key(guest,"s"); pump(clock+100)
+assert(statePacket(11).track==first.track,"guest cannot stop host")
+-- Wait more than two seconds, then third device joins current track.
+pump(first.startAt+2300)
+key(late,"p"); key(late,"j"); input(late,initial.code); pump(clock+1500)
+assert(#late.sound>0 and late.sound[1].byte>1,"late listener catches up to current track")
+assert(has(late,"3 listening"),"member count propagated")
+-- Host skips. Both listeners must stop old audio and start new together.
+enqueue(host,clock,"key",5); pump(clock+100)
+local second=assert(statePacket(11))
+assert(second.track=="Synthetic B.dfpwm" and second.seq>first.seq)
+local h,g,l=#host.sound,#guest.sound,#late.sound
+pump(second.startAt+100)
+assert(#host.sound==h+1 and #guest.sound==g+1 and #late.sound==l+1,"skip synchronized")
+assert(math.abs(host.sound[h+1].at-late.sound[l+1].at)<=50,"late client now synchronized")
+key(host,"s"); pump(clock+100)
+local stopped=assert(statePacket(11)); assert(stopped.track==false)
+h,g,l=#host.sound,#guest.sound,#late.sound
+pump(clock+1000)
+assert(#host.sound==h and #guest.sound==g and #late.sound==l,"host stop propagated")
+-- Guest leaves independently.
+key(guest,"p"); key(guest,"l"); pump(clock+1100)
+assert(has(guest,"Create party"),"guest left")
+assert(statePacket(11).count==2,"guest removed from count")
+-- Lost contact returns the guest to solo.
+late.mute=true
+pump(clock+12000)
+assert(has(late,"Create party"),"connection timeout exits party")
+assert(statePacket(11).count==1,"stale listener removed")
+-- Rejoin and host closes the room.
+late.mute=false; key(late,"j"); input(late,initial.code); pump(clock+100)
+assert(has(late,"LISTENING"))
+key(host,"p"); key(host,"l"); pump(clock+100)
+assert(has(late,"Create party"),"host close propagates")
+assert(not host.open[43817] and not late.open[43817],"owned modem channels closed")
+-- Host-only room progresses naturally at EOF; followers wait instead of
+-- independently continuing their own playlists.
+key(host,"h"); pump(clock+100)
+local newCode=assert(statePacket(11)).code
+key(late,"j"); input(late,newCode); pump(clock+100)
+key(host,"p"); key(host," "); pump(clock+100)
+local a=assert(statePacket(11))
+assert(a.track=="Synthetic A.dfpwm")
+pump(a.startAt+20500)
+local b=assert(statePacket(11))
+assert(b.track=="Synthetic B.dfpwm" and b.seq==a.seq+1,"host automatically advances")
+pump(b.startAt+100)
+assert(host.sound[#host.sound].byte==1 and late.sound[#late.sound].byte==1,"guest follows automatic advance")
+key(host,"q"); pump(clock+100)
+assert(has(late,"Create party"),"quit announces party end")
+for _,p in ipairs(packets) do assert(p.audio==nil and p.url==nil,"no audio or arbitrary URLs in messages") end
+print("PASS: solo/no modem, create/join, synchronized start, guest permissions, late join, skip/stop, automatic advance, member leave, timeout, host close, channel cleanup.")
