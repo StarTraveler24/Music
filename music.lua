@@ -1,4 +1,4 @@
--- MUSIC PLAYER v7 | Pocket-first, synchronized listening parties
+-- MUSIC PLAYER v8 | Live library search and synchronized listening parties
 -- Streams user-managed DFPWM files; playlists are saved on this computer.
 local dfpwm = require("cc.audio.dfpwm")
 local speaker = peripheral.find("speaker")
@@ -346,6 +346,30 @@ local function tracks(name)
 end
 
 local view, selected, songScroll, listScroll = "All Songs", 1, 0, 0
+-- Search is a temporary global library view, never a saved playlist.
+local searchQuery, searchEditing = nil, false
+local function searchKey(value)
+    return sortKey(value):gsub("é","e"):gsub("É","e"):gsub("è","e"):gsub("È","e")
+        :gsub("ä","a"):gsub("Ä","a"):gsub("ö","o"):gsub("Ö","o")
+        :gsub("ü","u"):gsub("Ü","u"):gsub("ñ","n"):gsub("Ñ","n")
+        :gsub("á","a"):gsub("Á","a"):gsub("í","i"):gsub("Í","i")
+        :gsub("ó","o"):gsub("Ó","o"):gsub("ú","u"):gsub("Ú","u")
+end
+local function visibleTracks()
+    if searchQuery==nil then return tracks(view) end
+    local result={}
+    local words={}
+    for word in searchKey(searchQuery):gmatch("%S+") do words[#words+1]=word end
+    for _, song in ipairs(songs) do
+        local name,match=searchKey(song.name),true
+        for _, word in ipairs(words) do
+            if not name:find(word,1,true) then match=false; break end
+        end
+        if match then result[#result+1]=song end
+    end
+    return result
+end
+
 local queue, queueIndex, queueName = {}, 0, ""
 local current, previous, state = nil, nil, "STOPPED"
 local revision, running = 0, true
@@ -432,9 +456,9 @@ local function shuffleTail(first)
 end
 local function playSelected()
     if not partyAllowed() then return end
-    local t=tracks(view)
+    local t=visibleTracks()
     if not t[selected] then message="No song selected."; return end
-    queue=t; queueName=view
+    queue=t; queueName=searchQuery~=nil and "Search results" or view
     local index=selected
     if config.shuffle then
         queue[1],queue[index]=queue[index],queue[1]
@@ -745,7 +769,32 @@ local function button(x,y,label,action,active)
     return x+#text+1
 end
 local function chooseView(name)
+    searchQuery,searchEditing=nil,false
     view=name; selected=1; songScroll=0; message=""; pocketPage="songs"
+end
+local function beginSearch()
+    if searchQuery==nil then
+        chooseView("All Songs")
+        searchQuery=""
+    end
+    pocketPage="songs"
+    searchEditing=true
+    message=""
+end
+local function clearSearch()
+    chooseView("All Songs")
+end
+local function editSearch(value)
+    searchQuery=value:sub(1,96)
+    selected,songScroll=1,0
+    message=""
+end
+local function searchBackspace()
+    if #searchQuery==0 then return end
+    local i=#searchQuery
+    -- Remove one complete UTF-8 character when a pasted name uses accents.
+    while i>1 and searchQuery:byte(i)>=128 and searchQuery:byte(i)<192 do i=i-1 end
+    editSearch(searchQuery:sub(1,i-1))
 end
 local function prompt(label, options)
     term.setBackgroundColor(P.bg); term.setTextColor(P.text); term.clear()
@@ -772,7 +821,7 @@ local function createList()
     config.lists[n]={}; save(); chooseView(n); message="Playlist created."
 end
 local function addSelected()
-    local song=tracks(view)[selected]
+    local song=visibleTracks()[selected]
     if not song then message="Select a song first."; return end
     local available=names(); table.remove(available,1)
     local answer=prompt("Add selected song to playlist",available)
@@ -788,7 +837,7 @@ local function addSelected()
     save(); message="Added to "..dest
 end
 local function removeSelected()
-    local song=tracks(view)[selected]
+    local song=visibleTracks()[selected]
     if view=="All Songs" or not song then message="Select a song in a playlist."; return end
     if view=="Christmas" then
         config.christmasAdd[song.id]=nil; config.christmasHide[song.id]=true
@@ -812,12 +861,12 @@ local function toggleShuffle()
     save()
 end
 local function toggleSort()
-    local old = tracks(view)[selected]
+    local old = visibleTracks()[selected]
     config.sortBy = config.sortBy == "title" and "artist" or "title"
     sortSongs()
     selected, songScroll = 1, 0
     if old then
-        for i, song in ipairs(tracks(view)) do
+        for i, song in ipairs(visibleTracks()) do
             if song.id == old.id then selected = i; songScroll = math.max(0, i-1); break end
         end
     end
@@ -828,6 +877,7 @@ local function toggleLoop()
 end
 local side, top, rows, listRows=0,0,0,0
 local function setPage(page)
+    searchEditing=false
     pocketPage=page
     message=""
     if page=="lists" then
@@ -838,7 +888,7 @@ local function setPage(page)
 end
 local function playAndShow()
     playSelected()
-    if current then pocketPage="now" end
+    if current then searchEditing=false; pocketPage="now" end
 end
 local function hit(x,y,w,action)
     buttons[#buttons+1]={x=x,y=y,w=w,act=action}
@@ -969,6 +1019,7 @@ local function scrollControls(count,offset,visible,change)
     end
 end
 local function openPartyPage()
+    searchEditing=false
     pocketPage="party"; message=""
 end
 local function closePartyPage()
@@ -1004,12 +1055,25 @@ local function renderParty()
     center(H,"P Back  |  Q Quit",P.muted)
 end
 
+local function searchField(x,y,width)
+    local fieldWidth=width-5
+    local value=searchQuery or ""
+    local prefix="> "
+    local cursor=searchEditing and "_" or ""
+    local room=math.max(1,fieldWidth-#prefix-#cursor)
+    if value=="" and not searchEditing then value="Type to search" end
+    if #value>room then value=value:sub(-room) end
+    draw(x,y,prefix..value..cursor,P.text,P.panel,fieldWidth)
+    hit(x,y,fieldWidth,beginSearch)
+    draw(x+fieldWidth+1,y,"[X]",P.accent,P.bg,3)
+    hit(x+fieldWidth+1,y,3,clearSearch)
+end
 local function renderPocket()
     side=0
     top=4
-    rows=math.max(1,math.floor((H-7)/2))
+    rows=math.max(1,math.floor((H-8)/2))
     listRows=math.max(1,H-8)
-    local t=tracks(view)
+    local t=visibleTracks()
     local list=names()
     selected=clamp(selected,1,math.max(1,#t))
     songScroll=clamp(songScroll,0,math.max(0,#t-rows))
@@ -1026,7 +1090,7 @@ local function renderPocket()
         center(H-8,b,P.text)
         center(H-7,artist,P.muted)
         local context=party.role~="solo" and ((party.role=="host" and "Host" or "Party").." - "..party.count.." listening")
-            or (current and (queueName.."  "..queueIndex.."/"..#queue) or (view.."  "..#t.." tracks"))
+            or (current and (queueName.."  "..queueIndex.."/"..#queue) or ((searchQuery~=nil and "Search" or view).."  "..#t.." tracks"))
         center(H-6,context,P.muted)
         clearLink(3,H-4,"|<",function() skip(-1,false) end,P.accent)
         local label=current and " STOP " or " PLAY "
@@ -1038,9 +1102,15 @@ local function renderPocket()
         if message~="" then center(H-2,message,P.muted) end
 
     elseif pocketPage=="songs" then
-        pocketHeader("SONGS",tostring(#t))
-        draw(2,2,view,P.muted,P.bg,W-2)
-        if #t==0 then center(7,"No songs in playlist",P.muted) end
+        pocketHeader(searchQuery~=nil and "SEARCH" or "SONGS",tostring(#t))
+        if searchQuery~=nil then
+            draw(2,2,#t.." matches",P.muted,P.bg,W-2)
+            searchField(2,3,W-2)
+        else
+            draw(2,2,view,P.muted,P.bg,W-11)
+            clearLink(W-8,2,"[F] Find",beginSearch,P.accent)
+        end
+        if #t==0 then center(7,searchQuery~=nil and "No matching songs" or "No songs in playlist",P.muted) end
         for i=1,rows do
             local idx=songScroll+i
             local song=t[idx]
@@ -1114,7 +1184,7 @@ local function render()
     if pocketPage=="party" and W>=24 and H>=14 then renderParty(); return end
     if W>=24 and H>=18 and W<38 then renderPocket(); return end
     if W<38 or H<14 then
-        draw(1,1,"Music v7",P.accent)
+        draw(1,1,"Music v8",P.accent)
         draw(1,3,"Screen too small. Need 24x18.")
         draw(1,4,"Press Q to quit.")
         return
@@ -1123,7 +1193,7 @@ local function render()
     top=4; rows=H-10; listRows=rows
     local contentX=side+2
     local contentWidth=W-side-1
-    local list=names(); local t=tracks(view)
+    local list=names(); local t=visibleTracks()
     selected=clamp(selected,1,math.max(1,#t))
     songScroll=clamp(songScroll,0,math.max(0,#t-rows))
     listScroll=clamp(listScroll,0,math.max(0,#list-listRows))
@@ -1131,9 +1201,13 @@ local function render()
     local status=party.role~="solo" and (party.role:upper().." / "..party.count) or (libraryState.."  "..#songs.." tracks")
     draw(W-#status,1,status,P.positive,P.panel)
     draw(1,2," PLAYLISTS",P.muted,P.bg,side)
-    draw(contentX,2,view.."  ("..#t..")",P.accent,P.bg,contentWidth)
+    draw(contentX,2,(searchQuery~=nil and "Search" or view).."  ("..#t..")",P.accent,P.bg,contentWidth)
     draw(1,3,string.rep("-",side),P.line)
-    draw(contentX,3,string.rep("-",contentWidth),P.line)
+    if searchQuery~=nil then searchField(contentX,3,contentWidth)
+    else
+        draw(contentX,3,string.rep("-",contentWidth),P.line)
+        clearLink(contentX,3,"[F] Search",beginSearch,P.accent)
+    end
     for i=1,rows do
         local y=top+i-1
         local name=list[listScroll+i]
@@ -1154,7 +1228,7 @@ local function render()
             end}
         end
     end
-    if #t==0 then draw(contentX,top,"No songs in playlist.",P.muted,P.bg,contentWidth) end
+    if #t==0 then draw(contentX,top,searchQuery~=nil and "No matching songs." or "No songs in playlist.",P.muted,P.bg,contentWidth) end
     local y=H-6
     local x=1
     x=button(x,y,"+ New",createList)
@@ -1176,12 +1250,13 @@ local function render()
     x=button(x,H-2,"Loop "..config.loop:upper(),toggleLoop,config.loop~="off")
     x=button(x,H-2,"Quit",function() running=false; leaveParty() end)
     draw(1,H-1,message~="" and message or (current and "Queue: "..queueName.." "..queueIndex.."/"..#queue or "Click a song, then Play."),P.muted,P.bg,W)
-    draw(1,H,"[P] Party  |  [A] Sort  |  Q Quit",P.muted,P.bg,W)
-    hit(1,H,9,openPartyPage)
-    hit(14,H,8,toggleSort)
+    draw(1,H,"[F] Search  [P] Party  [A] Sort  Q Quit",P.muted,P.bg,W)
+    hit(1,H,10,beginSearch)
+    hit(13,H,9,openPartyPage)
+    hit(24,H,8,toggleSort)
 end
 local function moveSong(delta)
-    local n=#tracks(view)
+    local n=#visibleTracks()
     selected=clamp(selected+delta,1,math.max(1,n))
     if selected<=songScroll then songScroll=selected-1 end
     if selected>songScroll+rows then songScroll=selected-rows end
@@ -1202,13 +1277,22 @@ local function gui()
     while running do
         local e,a,b,c=os.pullEvent()
         if e=="mouse_click" and a==1 then
+            searchEditing=false
             for _, hit in ipairs(buttons) do
                 if c==hit.y and b>=hit.x and b<hit.x+hit.w then hit.act(); break end
             end
         elseif e=="mouse_scroll" then
             if (W<38 and pocketPage=='lists') or (W>=38 and b<=side) then listScroll=listScroll+a elseif W>=38 or pocketPage=='songs' then songScroll=songScroll+a end
         elseif e=="key" then
-            if pocketPage=="party" then
+            if searchEditing then
+                if a==keys.enter then searchEditing=false
+                elseif a==keys.escape then clearSearch()
+                elseif a==keys.backspace then searchBackspace()
+                elseif a==keys.up or a==keys.down then
+                    searchEditing=false; moveSong(a==keys.up and -1 or 1)
+                end
+            elseif a==keys.escape and searchQuery~=nil and pocketPage~="party" then clearSearch()
+            elseif pocketPage=="party" then
                 if a==keys.escape or a==keys.tab then closePartyPage() end
             elseif W<38 and pocketPage=="lists" and (a==keys.up or a==keys.down or a==keys.pageUp or a==keys.pageDown) then
                 local delta=(a==keys.up and -1) or (a==keys.down and 1)
@@ -1227,15 +1311,19 @@ local function gui()
                 if W<38 then setPage(({now="songs",songs="lists",lists="more",more="now"})[pocketPage]) else cycleList() end
             elseif a==keys.left then skip(-1,false)
             elseif a==keys.right then skip(1,false) end
+        elseif e=="paste" and searchEditing then
+            editSearch(searchQuery..a:gsub("[%c]"," "))
         elseif e=="char" then
             local ch=a:lower()
-            if ch=="q" then running=false; leaveParty()
+            if searchEditing then editSearch(searchQuery..a)
+            elseif ch=="q" then running=false; leaveParty()
             elseif ch=="p" then
                 if pocketPage=="party" then closePartyPage() else openPartyPage() end
             elseif pocketPage=="party" then
                 if ch=="h" and party.role=="solo" then createParty()
                 elseif ch=="j" and party.role=="solo" then promptJoin()
                 elseif ch=="l" and party.role~="solo" then leaveParty(); message="Party closed. Solo mode." end
+            elseif ch=="f" then beginSearch()
             elseif ch=="s" then if partyAllowed() then stop() end
             elseif ch=="l" and W<38 then setPage("lists")
             elseif ch=="a" then toggleSort()
@@ -1248,7 +1336,7 @@ local function gui()
             elseif ch=="-" then changeVolume(-0.1) end
         end
         if running and (e=="mouse_click" or e=="mouse_scroll" or e=="key"
-            or e=="char" or e=="term_resize" or e=="music_render") then render() end
+            or e=="char" or e=="paste" or e=="term_resize" or e=="music_render") then render() end
     end
 end
 

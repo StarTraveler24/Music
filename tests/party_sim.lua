@@ -23,8 +23,8 @@ local function pump(to)
     end
     clock=to
 end
-local function device(id,wireless,w,h)
-    local d={id=id,open={},sound={},stops=0,screen={},files={},timer=0,canceled={},reads=0}
+local function device(id,wireless,w,h,catalog)
+    local d={id=id,open={},sound={},stops=0,screen={},files={},timer=0,canceled={},reads=0,urls={}}
     devices[#devices+1]=d
     local env=setmetatable({},{__index=_G}); env._G=env
     local modem={
@@ -67,11 +67,21 @@ local function device(id,wireless,w,h)
     env.print=function(...)d.printed=table.concat({...}," ")end
     env.fs={exists=function()return false end,open=function()return {write=function() end,close=function() end}end}
     env.textutils={serialize=function() return "{}"end,unserializeJSON=function()
-        return {{type="file",name="Synthetic A.dfpwm"},{type="file",name="Synthetic B.dfpwm"}}
+        local result={}
+        for _, name in ipairs(catalog or {"Synthetic A.dfpwm","Synthetic B.dfpwm"}) do
+            result[#result+1]={type="file",name=name}
+        end
+        return result
     end}
     env.http={get=function(url)
         if url:find("api.github",1,true) then return {readAll=function()return "mock"end,close=function()end} end
-        assert(url:find("Synthetic%%20[AB]%.dfpwm"),"unexpected URL "..url)
+        local valid=false
+        for _, name in ipairs(catalog or {"Synthetic A.dfpwm","Synthetic B.dfpwm"}) do
+            local encoded=name:gsub("([^%w%-%._~])",function(c) return string.format("%%%02X",c:byte()) end)
+            if url:sub(-#encoded)==encoded then valid=true; break end
+        end
+        assert(valid,"unexpected URL "..url)
+        d.urls[#d.urls+1]=url
         d.reads=d.reads+1
         local pos=0
         return {close=function()end,read=function(n)
@@ -96,7 +106,7 @@ local function device(id,wireless,w,h)
                 if a[1]~="timer" or not d.canceled[a[2]] then return table.unpack(a,1,a.n) end
             end
         end}
-    env.keys={enter=1,up=2,down=3,left=4,right=5,tab=6,pageUp=7,pageDown=8,escape=9}
+    env.keys={enter=1,up=2,down=3,left=4,right=5,tab=6,pageUp=7,pageDown=8,escape=9,backspace=10}
     env.read=function()
         local _, value=env.os.pullEvent("test_input")
         return value
@@ -154,6 +164,9 @@ assert(initial.track==false and initial.seq==1)
 key(guest,"p"); key(guest,"j"); input(guest,initial.code); pump(clock+100)
 assert(has(guest,"LISTENING") and has(guest,"2 listening"),"guest joined")
 key(host,"p"); key(guest,"p")
+-- Host starts a coordinated queue directly from search results.
+key(host,"f"); enqueue(host,clock,"paste","Synthetic"); pump(clock)
+enqueue(host,clock,"key",1); pump(clock)
 key(host," "); pump(clock+50)
 local first=assert(statePacket(11))
 assert(first.track=="Synthetic A.dfpwm" and first.startAt>clock)
@@ -161,8 +174,13 @@ assert(#host.sound==0 and #guest.sound==0,"future start honored")
 pump(first.startAt+100)
 assert(#host.sound==1 and #guest.sound==1,"both played")
 assert(math.abs(host.sound[1].at-guest.sound[1].at)<=50,"host guest start timing")
+key(guest,"f"); enqueue(guest,clock,"paste","Synthetic B"); pump(clock)
+assert(has(guest,"1 matches"),"guest can search while listening")
+enqueue(guest,clock,"key",1); pump(clock)
+enqueue(guest,clock,"key",1); pump(clock)
 key(guest,"s"); pump(clock+100)
-assert(statePacket(11).track==first.track,"guest cannot stop host")
+assert(statePacket(11).track==first.track,"guest cannot change or stop host playback")
+assert(guest.urls[#guest.urls]:find("Synthetic%%20A"),"guest continues host track")
 -- Wait more than two seconds, then third device joins current track.
 pump(first.startAt+2300)
 key(late,"p"); key(late,"j"); input(late,initial.code); pump(clock+1500)
@@ -213,3 +231,51 @@ key(host,"q"); pump(clock+100)
 assert(has(late,"Create party"),"quit announces party end")
 for _,p in ipairs(packets) do assert(p.audio==nil and p.url==nil,"no audio or arbitrary URLs in messages") end
 print("PASS: solo/no modem, create/join, synchronized start, guest permissions, late join, skip/stop, automatic advance, member leave, timeout, host close, channel cleanup.")
+
+-- Search behavior on wide and pocket screens. No real music files or downloads.
+local catalog={"Test Aurora - Bright Sky.dfpwm","Test Orion - Red Sky.dfpwm",
+    "Bôa Demo - Violet.dfpwm","Quiet - Moon [Demo].dfpwm"}
+local wide=device(51,false,51,19,catalog)
+local pocket=device(52,false,26,20,catalog)
+local function event(d,...) enqueue(d,clock,...); pump(clock) end
+key(wide,"f")
+event(wide,"paste","SKY ORION")
+assert(has(wide,"Search  (1)") and has(wide,"Red Sky") and not has(wide,"Bright Sky"),"case-insensitive tokens in any order")
+event(wide,"key",1) -- Finish entry; must not start playback.
+assert(wide.reads==0,"Enter finishes editing without starting music")
+event(wide,"key",1) -- Play selected result.
+assert(wide.urls[#wide.urls]:find("Test%%20Orion"),"correct filtered result plays")
+local playingReads=wide.reads
+local playingStops=wide.stops
+event(wide,"key",9) -- Escape clears filter, not playback.
+assert(has(wide,"All Songs  (4)") and wide.reads==playingReads and wide.stops==playingStops,"clear preserves playback")
+key(wide,"f")
+event(wide,"paste","[demo]") -- Literal metacharacters must not become Lua patterns.
+assert(has(wide,"Search  (1)") and has(wide,"Quiet"),"punctuation search")
+key(wide,"q") -- While editing, q is text, not quit.
+assert(has(wide,"Search  (0)") and has(wide,"No matching songs"),"live no-results state")
+event(wide,"key",10)
+assert(has(wide,"Search  (1)"),"backspace updates results")
+event(wide,"key",9)
+key(wide,"f"); event(wide,"paste","boa")
+assert(has(wide,"Search  (1)") and has(wide,"Violet"),"accent-insensitive matching")
+event(wide,"key",1)
+event(wide,"mouse_click",1,2,4) -- All Songs playlist selection clears search.
+assert(has(wide,"All Songs  (4)"),"choosing playlist clears search")
+key(wide,"q")
+-- Open the pocket Songs tab and click the visible search control.
+event(pocket,"mouse_click",1,9,20)
+assert(has(pocket,"[F] Find"),"pocket search control visible")
+event(pocket,"mouse_click",1,19,2)
+assert(has(pocket,"SEARCH"),"pocket search button opens field")
+event(pocket,"paste","sky")
+assert(has(pocket,"2 matches") and has(pocket,"Bright Sky") and has(pocket,"Red Sky"),"pocket live search")
+event(pocket,"key",1)
+event(pocket,"key",3) -- Select second matched song.
+event(pocket,"key",1)
+assert(pocket.urls[#pocket.urls]:find("Test%%20Orion"),"pocket filtered selection plays correct track")
+key(pocket,"f")
+event(pocket,"mouse_click",1,22,3)
+assert(has(pocket,"All Songs") and not has(pocket,"SEARCH"),"clear button restores complete library")
+key(pocket,"q")
+print("PASS: desktop and pocket live search, multiple terms, case and accents, literal punctuation, paste, editing and clear, correct selection, playback preservation, and party compatibility.")

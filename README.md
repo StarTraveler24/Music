@@ -1,19 +1,34 @@
-# ComputerCraft Music Player — v7
+# ComputerCraft Music Player — v8
 
 A standalone CC:Tweaked music player with local playlists, individual volume,
-and optional synchronized listening parties.
+live song search, and optional synchronized listening parties.
 
 ## Update
 
 On every participating computer, exit the old player, then:
 
 ```text
-wget https://raw.githubusercontent.com/StarTraveler24/Music/main/music.lua music_v7.lua
-music_v7
+wget https://raw.githubusercontent.com/StarTraveler24/Music/main/music.lua music_v8.lua
+music_v8
 ```
 
 If the file already exists, delete or rename that file before downloading again.
 Existing saved playlists and preferences in `/.music_player_v3` are preserved.
+
+## Search songs
+
+- Press **F** from the player, or click **[F] Find** on the pocket Songs tab
+  / **[F] Search** on desktop.
+- Type any part of a song title or artist. Results update while you type.
+  Search is case-insensitive, supports common accented letters and accepts
+  multiple words in any order. Pasting and Backspace work too.
+- Press **Enter** once to finish entering text. Select a result and press
+  Enter again (or click Play) to play it. The resulting queue contains the
+  matching tracks. Press F to edit your search.
+- Click **[X]** or press **Escape** to clear search. Selecting a playlist also
+  clears it. Filtering does not change stored playlists or interrupt a song
+  that is already playing. Party guests can browse results while the host
+  retains playback control.
 
 ## Listening parties
 
@@ -63,7 +78,7 @@ modem channel (43817) and limits room membership to 65 total devices.
 Run `lua tests/party_sim.lua` (Lua 5.2 or later) or
 `texlua tests/party_sim.lua` from the repository root. The test simulates
 independent computers, a shared clock, modems, and synthetic audio buffers.
-It does not download or use songs.
+It does not download or use songs. It also tests search on desktop and pocket layouts, including input, selection and compatibility with listening parties.
 
 In-game validation is still needed with two actual speakers and modems:
 compare playback starts, late joins, next track, stop, leaving, and loss
