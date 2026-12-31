@@ -230,6 +230,43 @@ if config.genreCatalogVersion < 2 then
     config.genreCatalogVersion = 2
     save()
 end
+-- Consolidate the original default playlists without discarding their saved edits.
+-- User-created playlists with other names are not touched.
+local consolidatedGenres = {
+    ["Rock & Metal"] = {"Metal & Rock", "Alternative Rock"},
+    ["Pop & Modern"] = {"Pop & Chill", "Hip-Hop", "Dance & Electronic", "Unsorted"},
+    ["Classics & Themes"] = {"Oldies", "Fallout Radio", "Country & Western", "Jazz & Swing", "Soundtracks", "Traditional"},
+}
+if config.genreCatalogVersion < 3 then
+    for name, sources in pairs(consolidatedGenres) do
+        local target = name
+        for existing, ids in pairs(config.lists) do
+            if type(existing) == "string" and type(ids) == "table"
+                and existing:lower() == name:lower() then
+                target = existing
+                break
+            end
+        end
+        if type(config.lists[target]) ~= "table" then config.lists[target] = {} end
+        local retire = {}
+        for existing, ids in pairs(config.lists) do
+            if type(existing) == "string" and type(ids) == "table" and existing ~= target then
+                for _, source in ipairs(sources) do
+                    if existing:lower() == source:lower() then
+                        for file, included in pairs(ids) do
+                            if included then config.lists[target][file] = true end
+                        end
+                        retire[#retire+1] = existing
+                        break
+                    end
+                end
+            end
+        end
+        for _, existing in ipairs(retire) do config.lists[existing] = nil end
+    end
+    config.genreCatalogVersion = 3
+    save()
+end
 local songs, libraryState = {}, "Loading"
 local function splitTrack(song)
     if not song then return "", "" end
