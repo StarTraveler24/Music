@@ -23,8 +23,8 @@ local function pump(to)
     end
     clock=to
 end
-local function device(id,wireless,w,h,catalog)
-    local d={id=id,open={},sound={},stops=0,screen={},files={},timer=0,canceled={},reads=0,urls={}}
+local function device(id,wireless,w,h,catalog,savedVolume)
+    local d={id=id,open={},sound={},stops=0,screen={},files={},timer=0,canceled={},reads=0,urls={},clears=0,blits=0,nextAudio=0}
     devices[#devices+1]=d
     local env=setmetatable({},{__index=_G}); env._G=env
     local modem={
@@ -41,9 +41,14 @@ local function device(id,wireless,w,h,catalog)
             end
         end,
     }
-    local speaker={stop=function() d.stops=d.stops+1 end,playAudio=function(buffer,vol)
-        d.sound[#d.sound+1]={at=clock,byte=buffer.first,volume=vol}
-        played[#played+1]={id=id,at=clock,byte=buffer.first}
+    local speaker={stop=function() d.stops=d.stops+1; d.nextAudio=0 end,playAudio=function(buffer,vol)
+        if d.limitAudio and clock<d.nextAudio then return false end
+        if d.limitAudio then
+            d.nextAudio=clock+500
+            enqueue(d,d.nextAudio,"speaker_audio_empty","speaker")
+        end
+        d.sound[#d.sound+1]={at=clock,byte=buffer[1],volume=vol,positive=buffer[2],negative=buffer[3]}
+        played[#played+1]={id=id,at=clock,byte=buffer[1]}
         return true
     end}
     env.peripheral={
@@ -53,20 +58,26 @@ local function device(id,wireless,w,h,catalog)
     }
     env.require=function(n)
         assert(n=="cc.audio.dfpwm")
-        return {make_decoder=function() return function(part) return {first=part:byte(1)} end end}
+        return {make_decoder=function() return function(part) return {part:byte(1),100,-100,127,-128} end end}
     end
-    env.colors={black=1,gray=2,lightGray=3,white=4,cyan=5,blue=6,lime=7,red=8,orange=9,yellow=10}
+    env.colors={black=1,gray=2,lightGray=3,white=4,cyan=5,blue=6,lime=7,red=8,orange=9,yellow=10,toBlit=function(c)return ("0123456789abcdef"):sub(c,c) end}
     env.term={getSize=function()return w,h end,isColor=function()return true end,
         getPaletteColor=function()return 0,0,0 end,setPaletteColor=function()end,
         setCursorPos=function(x,y) d.x=x; d.y=y end,
         setCursorBlink=function() end,setBackgroundColor=function() end,setTextColor=function() end,
-        clear=function()d.screen={}end,write=function(s)
+        clear=function()d.screen={}; d.clears=d.clears+1 end,write=function(s)
+            local row=d.screen[d.y] or string.rep(" ",w)
+            d.screen[d.y]=row:sub(1,d.x-1)..s..row:sub(d.x+#s)
+        end,
+        blit=function(s,fg,bg)
+            assert(#s==#fg and #s==#bg,"blit width mismatch")
+            d.blits=d.blits+1
             local row=d.screen[d.y] or string.rep(" ",w)
             d.screen[d.y]=row:sub(1,d.x-1)..s..row:sub(d.x+#s)
         end}
     env.print=function(...)d.printed=table.concat({...}," ")end
-    env.fs={exists=function()return false end,open=function()return {write=function() end,close=function() end}end}
-    env.textutils={serialize=function() return "{}"end,unserializeJSON=function()
+    env.fs={exists=function()return savedVolume~=nil end,open=function()return {write=function() end,readAll=function()return "mock"end,close=function() end}end}
+    env.textutils={serialize=function(data) d.saved=data.volume; return "{}"end,unserialize=function() return {volume=savedVolume,genreCatalogVersion=3}end,unserializeJSON=function()
         local result={}
         for _, name in ipairs(catalog or {"Synthetic A.dfpwm","Synthetic B.dfpwm"}) do
             result[#result+1]={type="file",name=name}
@@ -265,10 +276,14 @@ assert(has(wide,"All Songs  (4)"),"choosing playlist clears search")
 key(wide,"q")
 -- Open the pocket Songs tab and click the visible search control.
 event(pocket,"mouse_click",1,9,20)
-assert(has(pocket,"[F] Find"),"pocket search control visible")
-event(pocket,"mouse_click",1,19,2)
+assert(has(pocket,"Search") and not has(pocket,"[F] Find"),"pocket Search control visible")
+event(pocket,"mouse_click",1,21,2)
 assert(has(pocket,"SEARCH"),"pocket search button opens field")
-event(pocket,"paste","sky")
+local clears,blits=pocket.clears,pocket.blits
+key(pocket,"s")
+assert(pocket.clears==clears and pocket.blits>blits and pocket.blits-blits<20,"search redraws only changed rows")
+event(pocket,"paste","ky")
+assert(pocket.clears==clears,"search typing must never clear the terminal")
 assert(has(pocket,"2 matches") and has(pocket,"Bright Sky") and has(pocket,"Red Sky"),"pocket live search")
 event(pocket,"key",1)
 event(pocket,"key",3) -- Select second matched song.
@@ -279,3 +294,43 @@ event(pocket,"mouse_click",1,22,3)
 assert(has(pocket,"All Songs") and not has(pocket,"SEARCH"),"clear button restores complete library")
 key(pocket,"q")
 print("PASS: desktop and pocket live search, multiple terms, case and accents, literal punctuation, paste, editing and clear, correct selection, playback preservation, and party compatibility.")
+
+-- Volume must affect the actual signed PCM samples, not just the speaker argument.
+local volume=device(61,false,26,20,nil,2.7) -- legacy 270% setting
+volume.limitAudio=true
+event(volume,"mouse_click",1,23,20) -- More settings
+assert(has(volume,"100%"),"old above-range setting must clamp to 100%")
+key(volume,"+"); assert(has(volume,"100%"),"volume cannot go over 100")
+event(volume,"mouse_click",1,24,4); input(volume,"50")
+assert(has(volume,"50%") and volume.saved==0.5,"exact volume entry")
+key(volume," "); pump(clock+10)
+assert(volume.sound[1].volume==1 and volume.sound[1].positive==25 and volume.sound[1].negative==-25,"50% scales signed PCM to quarter amplitude")
+local vReads=volume.reads
+local vStops=volume.stops
+event(volume,"mouse_click",1,24,4); input(volume,"0")
+pump(clock+550)
+assert(volume.sound[#volume.sound].positive==0 and volume.sound[#volume.sound].negative==0,"0% is silence")
+assert(volume.reads==vReads and volume.stops==vStops,"adjusting volume does not restart song")
+key(volume,"-"); assert(has(volume,"0%"),"volume cannot go below zero")
+event(volume,"mouse_click",1,24,4); input(volume,"100%")
+pump(clock+550)
+assert(volume.sound[#volume.sound].positive==100 and volume.sound[#volume.sound].negative==-100,"100% restores unscaled samples")
+event(volume,"mouse_click",1,24,4); input(volume,"999")
+assert(has(volume,"100%"),"invalid percent rejected")
+key(volume,"-"); assert(has(volume,"95%") and volume.saved==0.95,"five percentage point adjustment")
+key(volume,"q")
+-- Host and listener independently adjust digital gain without desynchronizing.
+local vh=device(71,true,51,19)
+local vg=device(72,true,26,20)
+key(vh,"p"); key(vh,"h"); pump(clock+100)
+local vcode=assert(statePacket(71)).code
+key(vg,"p"); key(vg,"j"); input(vg,vcode); pump(clock+100)
+key(vg,"p") -- More settings
+event(vg,"mouse_click",1,24,4); input(vg,"50")
+key(vh,"p"); key(vh," "); pump(clock+100)
+local vp=assert(statePacket(71))
+pump(vp.startAt+100)
+assert(vh.sound[1].positive==100 and vg.sound[1].positive==25,"party guests have independent digital volume")
+assert(vh.sound[1].at==vg.sound[1].at,"volume does not affect synchronized start")
+key(vh,"q"); pump(clock+100); key(vg,"q")
+print("PASS: digital gain in solo and party playback, 0–100% limits, migration, exact entry, live volume changes without restart, and no search frame clears.")

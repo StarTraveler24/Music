@@ -1,4 +1,4 @@
--- MUSIC PLAYER v8 | Live library search and synchronized listening parties
+-- MUSIC PLAYER v9 | Reliable volume, flicker-free UI, search, and listening parties
 -- Streams user-managed DFPWM files; playlists are saved on this computer.
 local dfpwm = require("cc.audio.dfpwm")
 local speaker = peripheral.find("speaker")
@@ -56,7 +56,7 @@ pcall(function()
                 if type(data[k]) == "table" then config[k] = data[k] end
             end
             if type(data.genreCatalogVersion) == "number" then config.genreCatalogVersion = data.genreCatalogVersion end
-            if type(data.volume) == "number" then config.volume = clamp(data.volume,0,3) end
+            if type(data.volume) == "number" and data.volume==data.volume then config.volume = clamp(math.floor(data.volume*100+0.5)/100,0,1) end
             if data.sortBy == "artist" then config.sortBy = "artist" end
             config.shuffle = data.shuffle == true
             if data.loop == "all" or data.loop == "one" then config.loop = data.loop end
@@ -601,6 +601,35 @@ end
 -- Schedule half-second blocks against the server's UTC clock. Late listeners
 -- skip to the next block boundary instead of starting the whole song over.
 local PARTY_BYTES, PARTY_BLOCK_MS = 3000, 500
+-- Set a fixed speaker gain/range; attenuate the signed PCM samples ourselves.
+-- This works even when the speaker's volume argument is treated as an audio
+-- source setting instead of a per-buffer gain. A squared fader curve makes
+-- mid/low settings more audible as a change (50% -> 25% sample amplitude).
+-- Preserve the unscaled buffer so a volume change while waiting to queue can
+-- be applied from the original, without compounding attenuation.
+local function queueAudio(buffer,token)
+    local scaled,lastVolume
+    while running and token==revision do
+        local volume=config.volume
+        if lastVolume~=volume then
+            if volume>=1 then
+                scaled=buffer
+            else
+                scaled={}
+                local gain=volume*volume
+                for i=1,#buffer do
+                    local v=buffer[i]*gain
+                    scaled[i]=v>=0 and math.floor(v+0.5) or math.ceil(v-0.5)
+                end
+            end
+            lastVolume=volume
+        end
+        if speaker.playAudio(scaled,1) then return true end
+        os.pullEvent()
+    end
+    return false
+end
+
 local function waitUntil(when,token)
     while running and token==revision and nowMs()<when do
         local timer=os.startTimer(math.max(0.05,(when-nowMs())/1000))
@@ -651,10 +680,7 @@ local function syncPlayback(response,token,startAt)
         local buffer=decoder(chunk)
         -- Only queue a little early to avoid cumulative buffer lead.
         if not waitUntil(due-(started and 100 or 0),token) then return end
-        while running and token==revision do
-            if speaker.playAudio(buffer,config.volume) then break end
-            os.pullEvent()
-        end
+        if not queueAudio(buffer,token) then return end
         if not running or token~=revision then return end
         if state~="PLAYING" then state="PLAYING"; uiUpdate() end
         started=true
@@ -681,17 +707,16 @@ local function worker()
                 state="PLAYING"; uiUpdate()
                 local decoder=dfpwm.make_decoder()
                 while token==revision do
-                    local chunk=response.read(16384)
+                    -- Match party's shorter half-second buffers: changing the
+                    -- fader takes effect promptly on the next accepted buffer.
+                    local chunk=response.read(PARTY_BYTES)
                     if not chunk or #chunk==0 then break end
                     local buffer=decoder(chunk)
-                    while token==revision do
-                        if speaker.playAudio(buffer,config.volume) then break end
-                        os.pullEvent()
-                    end
+                    if not queueAudio(buffer,token) then break end
                 end
                 if token==revision then
                     -- Let the last queued samples finish, but remain interruptible.
-                    local timer=os.startTimer(3)
+                    local timer=os.startTimer(1.1)
                     while token==revision do
                         local e,id=os.pullEvent()
                         if e=="timer" and id==timer then break end
@@ -750,14 +775,45 @@ local function cut(s,w)
     if w<=3 then return s:sub(1,w) end
     return s:sub(1,w-3).."..."
 end
+-- Render into a small text/color frame, then blit only rows that changed.
+-- This avoids clearing the whole screen when a search character or a party
+-- heartbeat arrives. Prompts continue to use the physical terminal directly.
+local frame,previousFrame
+local function beginFrame()
+    frame={}
+    local blank=string.rep(" ",W)
+    local fg=string.rep(colors.toBlit(P.text),W)
+    local bg=string.rep(colors.toBlit(P.bg),W)
+    for y=1,H do frame[y]={blank,fg,bg} end
+end
+local function flushFrame()
+    for y,row in ipairs(frame) do
+        local old=previousFrame and previousFrame[y]
+        if not old or row[1]~=old[1] or row[2]~=old[2] or row[3]~=old[3] then
+            term.setCursorPos(1,y)
+            term.blit(row[1],row[2],row[3])
+        end
+    end
+    previousFrame,frame=frame,nil
+end
 local function draw(x,y,s,fg,bg,width)
     if y<1 or y>H or x<1 or x>W then return end
     local n=math.min(width or #tostring(s),W-x+1)
     if n<1 then return end
     s=cut(s,n)
     if width then s=s..string.rep(" ",n-#s) end
-    term.setCursorPos(x,y); term.setTextColor(fg or P.text)
-    term.setBackgroundColor(bg or P.bg); term.write(s)
+    fg,bg=fg or P.text,bg or P.bg
+    if frame then
+        local row=frame[y]
+        local len=#s
+        local function replace(value,part) return value:sub(1,x-1)..part..value:sub(x+len) end
+        row[1]=replace(row[1],s)
+        row[2]=replace(row[2],string.rep(colors.toBlit(fg),len))
+        row[3]=replace(row[3],string.rep(colors.toBlit(bg),len))
+    else
+        term.setCursorPos(x,y); term.setTextColor(fg)
+        term.setBackgroundColor(bg); term.write(s)
+    end
 end
 local function button(x,y,label,action,active)
     local text=" "..label.." "
@@ -797,6 +853,7 @@ local function searchBackspace()
     editSearch(searchQuery:sub(1,i-1))
 end
 local function prompt(label, options)
+    previousFrame=nil -- The prompt overwrites the terminal outside the frame.
     term.setBackgroundColor(P.bg); term.setTextColor(P.text); term.clear()
     draw(2,2,label,P.accent)
     local y=4
@@ -852,8 +909,25 @@ local function toggle()
     if not partyAllowed() then return end
     if current then stop() else playSelected() end
 end
+local function setVolumePercent(percent)
+    config.volume=clamp(math.floor(percent+0.5),0,100)/100
+    save()
+    -- Wake a blocked playback worker so it can recalculate the pending PCM
+    -- buffer with the new gain. Do not stop/restart the current track.
+    os.queueEvent("music_volume")
+end
 local function changeVolume(delta)
-    config.volume=clamp(math.floor((config.volume+delta)*10+0.5)/10,0,3); save()
+    setVolumePercent(config.volume*100+delta)
+end
+local function promptVolume()
+    local value=prompt("Set volume (0-100%)")
+    if value=="" then return end
+    local percent=tonumber((value:gsub("%%$","")))
+    if not percent or percent~=percent or percent<0 or percent>100 then
+        message="Enter a volume from 0 to 100."
+        return
+    end
+    setVolumePercent(percent)
 end
 local function toggleShuffle()
     config.shuffle=not config.shuffle
@@ -1107,8 +1181,8 @@ local function renderPocket()
             draw(2,2,#t.." matches",P.muted,P.bg,W-2)
             searchField(2,3,W-2)
         else
-            draw(2,2,view,P.muted,P.bg,W-11)
-            clearLink(W-8,2,"[F] Find",beginSearch,P.accent)
+            draw(2,2,view,P.muted,P.bg,W-9)
+            clearLink(W-6,2,"Search",beginSearch,P.accent)
         end
         if #t==0 then center(7,searchQuery~=nil and "No matching songs" or "No songs in playlist",P.muted) end
         for i=1,rows do
@@ -1157,10 +1231,11 @@ local function renderPocket()
 
     else
         pocketHeader("SETTINGS",libraryState)
-        draw(2,4,"Volume",P.text)
+        draw(2,4,"Volume (tap %)",P.text)
         draw(W-5,4,math.floor(config.volume*100+0.5).."%",P.accent)
-        clearLink(2,5,"- Lower",function() changeVolume(-0.1) end,P.muted)
-        clearLink(W-8,5,"Raise +",function() changeVolume(0.1) end,P.muted)
+        hit(1,4,W,promptVolume)
+        clearLink(2,5,"- Lower",function() changeVolume(-5) end,P.muted)
+        clearLink(W-8,5,"Raise +",function() changeVolume(5) end,P.muted)
         draw(2,7,"Shuffle",P.text)
         draw(W-4,7,config.shuffle and "ON" or "OFF",config.shuffle and P.accent or P.muted)
         hit(1,7,W,toggleShuffle)
@@ -1178,13 +1253,11 @@ local function renderPocket()
     end
     nav()
 end
-local function render()
-    W,H=term.getSize(); buttons={}
-    term.setBackgroundColor(P.bg); term.clear(); term.setCursorBlink(false)
+local function renderContent()
     if pocketPage=="party" and W>=24 and H>=14 then renderParty(); return end
     if W>=24 and H>=18 and W<38 then renderPocket(); return end
     if W<38 or H<14 then
-        draw(1,1,"Music v8",P.accent)
+        draw(1,1,"Music v9",P.accent)
         draw(1,3,"Screen too small. Need 24x18.")
         draw(1,4,"Press Q to quit.")
         return
@@ -1242,9 +1315,9 @@ local function render()
     x=button(x,H-3,"|<",function() skip(-1,false) end)
     x=button(x,H-3,current and "STOP" or "PLAY",toggle,current~=nil)
     x=button(x,H-3,">|",function() skip(1,false) end)
-    x=button(x,H-3,"-",function() changeVolume(-0.1) end)
-    x=button(x,H-3,math.floor(config.volume*100+0.5).."%",function() changeVolume(0) end)
-    x=button(x,H-3,"+",function() changeVolume(0.1) end)
+    x=button(x,H-3,"-",function() changeVolume(-5) end)
+    x=button(x,H-3,math.floor(config.volume*100+0.5).."%",promptVolume)
+    x=button(x,H-3,"+",function() changeVolume(5) end)
     x=1
     x=button(x,H-2,config.shuffle and "Shuffle ON" or "Shuffle OFF",toggleShuffle,config.shuffle)
     x=button(x,H-2,"Loop "..config.loop:upper(),toggleLoop,config.loop~="off")
@@ -1254,6 +1327,14 @@ local function render()
     hit(1,H,10,beginSearch)
     hit(13,H,9,openPartyPage)
     hit(24,H,8,toggleSort)
+end
+local function render()
+    W,H=term.getSize()
+    buttons={}
+    term.setCursorBlink(false)
+    beginFrame()
+    renderContent()
+    flushFrame()
 end
 local function moveSong(delta)
     local n=#visibleTracks()
@@ -1332,8 +1413,8 @@ local function gui()
             elseif ch=="a" then addSelected()
             elseif ch=="d" then removeSelected()
             elseif ch==" " then toggle()
-            elseif ch=="+" or ch=="=" then changeVolume(0.1)
-            elseif ch=="-" then changeVolume(-0.1) end
+            elseif ch=="+" or ch=="=" then changeVolume(5)
+            elseif ch=="-" then changeVolume(-5) end
         end
         if running and (e=="mouse_click" or e=="mouse_scroll" or e=="key"
             or e=="char" or e=="paste" or e=="term_resize" or e=="music_render") then render() end

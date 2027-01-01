@@ -1,4 +1,4 @@
-# ComputerCraft Music Player — v8
+# ComputerCraft Music Player — v9
 
 A standalone CC:Tweaked music player with local playlists, individual volume,
 live song search, and optional synchronized listening parties.
@@ -8,20 +8,34 @@ live song search, and optional synchronized listening parties.
 On every participating computer, exit the old player, then:
 
 ```text
-wget https://raw.githubusercontent.com/StarTraveler24/Music/main/music.lua music_v8.lua
-music_v8
+wget https://raw.githubusercontent.com/StarTraveler24/Music/main/music.lua music_v9.lua
+music_v9
 ```
 
 If the file already exists, delete or rename that file before downloading again.
 Existing saved playlists and preferences in `/.music_player_v3` are preserved.
 
+## Volume
+
+Volume runs from **0% (mute) to 100% (full volume)**, with 100% as the
+default on a fresh installation. Older settings above 100% are clamped.
+
+Use the − / + controls or keyboard shortcuts to adjust by five percentage
+points. Click the percentage (or the volume row in pocket More settings) to
+enter any value from 0 to 100. The player adjusts the amplitude of the actual
+decoded audio samples, keeping the speaker's range setting fixed. At 50%, sample
+amplitude is 25% of full scale; this curved fader makes lower settings easier to
+hear. Short half-second buffers mean a change takes effect as new audio is
+queued, without restarting the song. Each party member retains their own volume.
+
 ## Search songs
 
-- Press **F** from the player, or click **[F] Find** on the pocket Songs tab
+- Press **F** from the player, or click **Search** on the pocket Songs tab
   / **[F] Search** on desktop.
 - Type any part of a song title or artist. Results update while you type.
   Search is case-insensitive, supports common accented letters and accepts
-  multiple words in any order. Pasting and Backspace work too.
+  multiple words in any order. Pasting and Backspace work too. The interface
+  updates only changed rows instead of clearing the screen while typing.
 - Press **Enter** once to finish entering text. Select a result and press
   Enter again (or click Play) to play it. The resulting queue contains the
   matching tracks. Press F to edit your search.
